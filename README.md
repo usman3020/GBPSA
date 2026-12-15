@@ -1,6 +1,6 @@
 # GBPSA
 R implementation of Granular-Ball Parametric Survival Analysis (GB-PSA) for survival modeling, simulation studies, and real-data benchmarking.
-# STANDALONE GB-PSA SIMULATION: exact algorithm and simulation design preserved.
+
 library(survival)
 library(ggplot2)
 library(openxlsx)
@@ -23,18 +23,18 @@ OPT <- list(
   stop_on_gbpsa_failure=TRUE,
   workbook='GBPSA_Simulation_10reps_5censor.xlsx'
 )
-# Only two scenarios: separated K=3 and homogeneous K=1.
+
 SCENARIOS <- data.frame(
   scenario=c('Easy_K3','Homogeneous'),
   K=c(3L,1L),
   separation=c('easy','hard'),
   stringsAsFactors=FALSE
 )
-# New simulation design has a new seed map; comparisons must be paired within this run.
+
 ORIGINAL_CASE_OFFSET <- c(Easy_K3=0L,Homogeneous=0L)
 FAMILY <- c('exponential','weibull','lognormal','loglogistic')
 
-# -------------------- reusable data structures and statistics ----------------
+
 bind_rows <- function(x) {
   x <- Filter(function(z) is.data.frame(z)&&nrow(z)>0,x)
   if(!length(x)) return(data.frame())
@@ -52,9 +52,6 @@ ari <- function(x,y) {
   if(abs(den)<1e-12) return(if(length(unique(x))==1&&length(unique(y))==1) 1 else 0)
   (a-e)/den
 }
-# Relabeling-invariant classification accuracy for clustering; one-to-one
-# matching between predicted groups and true simulated groups. Unlike purity,
-# this penalizes under-splitting, and it never uses truth during fitting.
 cluster_accuracy <- function(pred, truth) {
   if(length(pred)!=length(truth) || !length(pred) || anyNA(pred) || anyNA(truth))
     return(NA_real_)
@@ -62,7 +59,7 @@ cluster_accuracy <- function(pred, truth) {
   if(k > 15L) stop('Too many clusters for exact label assignment')
   w <- matrix(0,nrow=k,ncol=k)
   w[seq_len(nrow(z)),seq_len(ncol(z))] <- as.matrix(z)
-  # Dynamic-programming maximum-weight one-to-one assignment.
+  
   scores <- rep(-Inf,2^k); scores[1L] <- 0
   for(i in seq_len(k)) {
     newer <- rep(-Inf,2^k)
@@ -90,9 +87,7 @@ simulate <- function(n,K,separation,censor,noise,seed) {
   grp<-sample.int(K,n,replace=TRUE)
   X<-centres[grp,,drop=FALSE]+matrix(rnorm(2*n),n,2)
   colnames(X)<-c('x1','x2')
-  # Simulate event outcomes BEFORE noise variables so changing the number of
-  # irrelevant predictors under the same seed leaves the core outcome fixed.
-  # Four candidate families appear when K=4. These are NOT fitting labels.
+  
   fam<-rep(c('weibull','lognormal','exponential','loglogistic'),length.out=K)
   surv_time<-numeric(n)
   for(k in seq_len(K)) {
@@ -124,11 +119,7 @@ scaler_apply <- function(d,sc) {
   sweep(sweep(X,2,sc$mu,'-'),2,sc$sd,'/')
 }
 
-# Gaussian-mixture evidence is computed on observed covariates only. It does
-# NOT use latent simulation labels, even in the easy-separation scenario.
-# A one-Gaussian-vs-two-Gaussian BIC comparison is deliberately conservative:
-# an ordinary unimodal Gaussian should not be split simply because K-means
-# always reduces within-cluster sum of squares.
+
 mixture_evidence <- function(x, starts=3L, maxit=65L) {
   x <- as.numeric(x); n <- length(x)
   if(n < 25L || sd(x) < 1e-9) return(list(evidence=-Inf, cut=NA_real_))
@@ -162,13 +153,12 @@ mixture_evidence <- function(x, starts=3L, maxit=65L) {
     }
   }
   if(is.null(best)) return(list(evidence=-Inf,cut=NA_real_))
-  # Two-component normal mixture has five parameters; one Gaussian has two.
-  evidence <- 2*(best_ll-ll1)-3*log(n)
+ 
+   evidence <- 2*(best_ll-ll1)-3*log(n)
   list(evidence=as.numeric(evidence),cut=mean(best))
 }
 
-# Retain variables with genuine geometry evidence; otherwise use survival
-# association. Selection is performed afresh on each fitting fold.
+
 select_covariates <- function(d,covs,max_features=2L) {
   geo <- vapply(covs,function(v) mixture_evidence(d[[v]])$evidence,numeric(1))
   association <- vapply(covs,function(v) {
@@ -184,8 +174,7 @@ select_covariates <- function(d,covs,max_features=2L) {
   names(sort(rank_score,decreasing=TRUE))[seq_len(min(max_features,length(covs)))]
 }
 
-# All four distributions share the survreg AFT regression interface.
-# Exact censored likelihood, constant parameter accounting across comparisons.
+
 aft_fit_all <- function(d,covs,criterion='BIC') {
   covs<-covs[vapply(d[covs],function(z) sd(z)>1e-9,logical(1))]
   rhs<-if(length(covs)) reformulate(covs,response='Surv(time,event)') else Surv(time,event)~1
@@ -195,7 +184,7 @@ aft_fit_all <- function(d,covs,criterion='BIC') {
   tab<-bind_rows(lapply(FAMILY,function(f) {
     fit<-fits[[f]]
     if(is.null(fit)) return(data.frame(family=f,status='failed',loglik=NA_real_,parameters=NA_real_,
-                                       AIC=NA_real_,AICc=NA_real_,BIC=NA_real_))
+       AIC=NA_real_,AICc=NA_real_,BIC=NA_real_))
     LL<-as.numeric(logLik(fit));p<-attr(logLik(fit),'df');N<-nrow(d)
     AIC<- -2*LL+2*p; AICc<-if(N>p+1) AIC+2*p*(p+1)/(N-p-1) else Inf
     data.frame(family=f,status='ok',loglik=LL,parameters=p,
@@ -212,8 +201,6 @@ aft_fit_all <- function(d,covs,criterion='BIC') {
        p=tab$parameters[win],tab=tab,covs=covs)
 }
 
-# Closed-form AFT survival probabilities. This avoids costly row-by-row
-# flexsurv summary calls; all methods evaluated on the identical time grid.
 aft_predict <- function(m,newdata,times) {
   fit<-m$fit;mu<-as.numeric(predict(fit,newdata=newdata,type='lp'))
   sc<-if(m$family=='exponential') 1 else fit$scale
@@ -228,7 +215,6 @@ aft_predict <- function(m,newdata,times) {
   S
 }
 
-# Split rules are saved and followed identically at fitting and prediction.
 apply_rule <- function(X,rule) {
   if(rule$type=='median') return(ifelse(X[,rule$variable] <= rule$threshold,1L,2L))
   if(rule$type=='projection') {
@@ -369,7 +355,7 @@ surv_step <- function(fit,t,left=FALSE) {
   idx<-findInterval(t,fit$time,left.open=left)
   c(1,fit$surv)[idx+1L]
 }
-# Robust IPCW evaluation on a predeclared, common train-derived time grid.
+
 score <- function(train,test,S,times,return_diagnostics=FALSE) {
   diag <- list(n_fallback=0L, evaluation_points=length(times),
                informative_pairs=NA_real_, issue='')
@@ -389,10 +375,8 @@ score <- function(train,test,S,times,return_diagnostics=FALSE) {
     diag$issue <- sprintf('Replaced %d nonfinite predicted survival cells using training KM',sum(bad))
     warning(diag$issue,call.=FALSE)
   }
-  # IMPORTANT: preserve the matrix dimensions of survival predictions.
-  # pmax(0, pmin(1, S)) may drop dim(S) because the first arguments
-  # are scalar. That makes ncol(S) NULL and causes -ncol(S) to fail.
-  S[] <- pmax(0, pmin(1, as.numeric(S)))
+ 
+   S[] <- pmax(0, pmin(1, as.numeric(S)))
   stopifnot(is.matrix(S), nrow(S) == nrow(test), ncol(S) == length(times))
   dt <- diff(times)
   rmst <- as.numeric((S[,-ncol(S),drop=FALSE] + S[,-1,drop=FALSE]) %*% dt / 2)
@@ -402,8 +386,6 @@ score <- function(train,test,S,times,return_diagnostics=FALSE) {
   ci <- tryCatch(as.numeric(concordance(Surv(time,event)~risk,
                                         data=transform(test,risk=risk),reverse=TRUE)$concordance),
                  error=function(e) NA_real_)
-  # Some survival versions return NA if no comparable pairs: true C-index is
-  # mathematically undefined then. Never report a fabricated 0.5.
   if(!is.finite(ci)) {
     if(length(unique(risk))==1 && sum(test$event)>0L &&
        any(outer(test$time,test$time, '<') & outer(test$event==1L,rep(TRUE,nrow(test)),'&'))) {
@@ -411,9 +393,7 @@ score <- function(train,test,S,times,return_diagnostics=FALSE) {
     } else stop('C-index undefined: no informative comparable observed-event pairs or invalid risk.')
   }
   kmc <- survfit(Surv(time,1-event)~1,data=train)
-  # IPCW: use G(t) for patients still at risk and G(T_i-) for observed deaths.
-  # A positive predeclared floor keeps late censor weights stable; the same
-  # floor and time grid apply to all comparators in this dataset/split.
+ 
   floor_G <- OPT$score_censor_floor
   G_eval <- pmax(floor_G, surv_step(kmc,times))
   G_event <- pmax(floor_G,surv_step(kmc,test$time,left=TRUE))
@@ -446,7 +426,7 @@ rsf_predict <- function(fit,d,times) {
   out
 }
 
-# Family recovery = subject-weighted exact family matching. ARI = clusters.
+
 recovery <- function(gb,train,test) {
   a<-route(gb,train);b<-route(gb,test)
   fa<-vapply(a,function(i) gb$leaves[[i]]$model$family,character(1))
@@ -465,9 +445,6 @@ recovery <- function(gb,train,test) {
     count_correct=as.numeric(gb$balls==length(unique(train$true_group))))
 }
 
-# Truncate a full fitted tree to any shallower depth WITHOUT refitting the
-# same AFT models. The parent model at each internal node was already fitted.
-# Prefix-equivalence holds because fit_gb() resets the SAME seed for each depth.
 prune_gb <- function(gb,cut_depth) {
   out <- gb
   leaves <- list()
@@ -491,8 +468,7 @@ prune_gb <- function(gb,cut_depth) {
   geototal <- function(node) if(node$terminal) 0 else
     node$geometry_evidence+geototal(node$left)+geototal(node$right)
   out$geometry_evidence <- geototal(out$tree)
-  # Diagnostics refer to node ids from the complete tree; filter retained
-  # internal nodes to avoid reporting pruned splits as final splits.
+ 
   nodes <- integer()
   visit <- function(node) {
     if(node$terminal) return(invisible(NULL))
@@ -507,9 +483,6 @@ prune_gb <- function(gb,cut_depth) {
   out
 }
 
-# Validation uses the original, previously successful GB-PSA scoring rule.
-# This separation is deliberate: changing report-time IBS weighting must never
-# change which granular-ball depth is selected or cause all depth trials to fail.
 score_validation <- function(train,test,S,times) {
   if(is.null(S) || !is.matrix(S) || any(!is.finite(S)))
     stop('Validation survival prediction has non-finite values or invalid shape.')
@@ -540,7 +513,6 @@ score_validation <- function(train,test,S,times) {
   c(cindex=ci,ibs=ibs)
 }
 
-# Train-only holdout depth selection. No true group/family labels are used.
 fit_validated_gb <- function(train,covs,seed,opt=OPT) {
   set.seed(seed+17L)
   id <- sample.int(nrow(train));ni <- max(55L,floor(nrow(train)*(1-opt$validation_fraction)))
@@ -597,11 +569,9 @@ fit_validated_gb <- function(train,covs,seed,opt=OPT) {
          'Examine censoring support and event counts; do not replace them with invented scores.',
          call.=FALSE)
   }
-  # Predictive approach: minimize heldout IBS; lowest depth breaks ties.
   pred_depth <- tab$depth[ok[which.min(tab$validation_ibs[ok])]]
-  # Hybrid approach: among candidates within a predeclared validation IBS
-  # tolerance, prefer genuine multimodality after penalizing extra balls.
-  admissible <- ok[tab$validation_ibs[ok] <= min(tab$validation_ibs[ok]) +
+
+    admissible <- ok[tab$validation_ibs[ok] <= min(tab$validation_ibs[ok]) +
                      opt$hybrid_ibs_tolerance]
   evidence_score <- tab$geometry_evidence[admissible] -
     opt$ball_complexity_penalty*(tab$balls[admissible]-1L)
@@ -610,9 +580,7 @@ fit_validated_gb <- function(train,covs,seed,opt=OPT) {
   if(length(best)==0L || !is.finite(evidence_score[which.max(evidence_score)]))
     best <- ok[which.min(tab$validation_ibs[ok])]
   hybrid_depth <- tab$depth[best]
-  # Both are refitted on the entire outer training sample; no test leakage.
-  # Fit only the deepest selected model; its shallower prefix is reusable.
-  # This avoids a second outer-training tree construction when depths differ.
+ 
   outer_full <- NULL
   if(isTRUE(opt$reuse_depth_tree)) {
     outer_full <- tryCatch(
@@ -823,8 +791,7 @@ summary_group<-function(d,group_cols) {
 }
 SUMMARY<-summary_group(RAW,c('scenario','n','censor_target','method'))
 RECOVERY<-subset(SUMMARY,method%in%c('GB-PSA hybrid','GB-PSA predictive'))
-# Detailed selected-family output for each retained ball is in BALL_MODELS.
-# Frequency is the number of fitted terminal balls, not number of datasets.
+
 SELECTED_FAMILIES <- if(nrow(BALL_MODELS)) {
   z<-as.data.frame(table(BALL_MODELS$scenario,BALL_MODELS$method,
                          BALL_MODELS$family),stringsAsFactors=FALSE)
@@ -850,12 +817,11 @@ ACC_ARI_FORMATTED <- if(nrow(ACC_ARI)) {
   z
 } else data.frame()
 FAILURES<-subset(RAW,nzchar(error))
-# Method- and scenario-specific diagnostics, all from finished simulations.
+
 GB_AUDIT <- subset(RAW,method %in% c('GB-PSA hybrid','GB-PSA predictive'))
 GB_AUDIT$correct_balls <- as.integer(GB_AUDIT$balls == ifelse(GB_AUDIT$scenario=='Homogeneous',1L,3L))
 AUDIT <- summary_group(GB_AUDIT,c('scenario','n','censor_target','method'))
-# Note: success/failure rates are descriptive; do not infer improvement without
-# comparing identical seeds on the original algorithm.
+
 AUDIT$correct_ball_rate <- vapply(seq_len(nrow(AUDIT)),function(i) {
   z <- subset(GB_AUDIT,scenario==AUDIT$scenario[i] & n==AUDIT$n[i] &
                 censor_target==AUDIT$censor_target[i] & method==AUDIT$method[i])
@@ -871,7 +837,7 @@ AUDIT$missing_ibs <- vapply(seq_len(nrow(AUDIT)),function(i) {
                 censor_target==AUDIT$censor_target[i] & method==AUDIT$method[i])
   sum(!is.finite(z$ibs))
 },integer(1))
-# Paired comparisons use only the exact same seed and test data.
+
 GB<-subset(RAW,method=='GB-PSA hybrid')
 PAIRED<-bind_rows(lapply(setdiff(unique(RAW$method),'GB-PSA hybrid'),function(method) {
   zz<-RAW[RAW$method==method,,drop=FALSE]
@@ -884,8 +850,8 @@ PAIRED<-bind_rows(lapply(setdiff(unique(RAW$method),'GB-PSA hybrid'),function(me
 
 RUNTIME<-data.frame()
 if(OPT$run_runtime) {
-  # One factor at a time; same seed identifies matched simulated draws.
-  design<-bind_rows(list(
+
+    design<-bind_rows(list(
     data.frame(factor='Sample size',value=c(200,300,500,1000)),
     data.frame(factor='Noise variables',value=c(0,5,10,20)),
     data.frame(factor='Maximum depth',value=c(0,1,2,3)),
@@ -939,9 +905,7 @@ print(AUDIT[,c('scenario','n','censor_target','method','ari_test_mean',
 cat('\nFAILED METHOD FITS:',nrow(FAILURES),'\n')
 if(nrow(FAILURES))print(FAILURES[,c('scenario','n','seed','method','error')],row.names=FALSE)
 
-# Excel is saved first; plotting errors must never discard completed results.
 
-# Exactly one Excel workbook, in the current working directory.
 wb<-openxlsx::createWorkbook()
 sheets<-list(Settings=data.frame(setting=names(OPT),
                                  value=vapply(OPT,function(x) paste(x,collapse=', '),character(1))),
@@ -964,10 +928,7 @@ cat('\nExcel workbook written to:',normalizePath(OPT$workbook),'\n')
 
 # -------------------------------- plotting ---------------------------------
 
-# =================== AUTOMATIC FIGURE EXPORT ===================
-# Each graph is shown in the Plots pane (optional) AND stored as PNG/PDF.
-# Numbered descriptive filenames ensure no figure overwrites another.
-# This block runs only AFTER the numerical Excel workbook has been exported.
+
 OPT$save_plots <- TRUE
 OPT$plot_width <- 12
 OPT$plot_height <- 7.5
@@ -1112,7 +1073,7 @@ plot_all_summary<-function(raw,fam,balls,rt) {
   }
 }
 
-# Plotting is DEFINED here but is CALLED ONLY AFTER the simulations/Excel save.
+
 plot_acc_ari <- function(raw, selected_families) {
   d<-subset(raw,method %in% c('GB-PSA hybrid','GB-PSA predictive') &
               is.finite(accuracy_test) & is.finite(ari_test))
@@ -1177,7 +1138,7 @@ cat('Simulation-only results complete; Excel:', normalizePath(OPT$workbook), '\n
 
 FIG <- list(dir=if(exists("PLOT_DIR")) PLOT_DIR else getwd(), width=12, height=4.65, dpi=300,
             show=OPT$show_plots, save=OPT$save_plots, seed=20261215L)
-# Edit palette, captions, annotations and dimensions here.
+
 COL <- c('#416C9B','#CB795F','#4E9B84')
 
 save_and_show <- function(draw, name, width=FIG$width, height=FIG$height) {
@@ -1194,8 +1155,7 @@ save_and_show <- function(draw, name, width=FIG$width, height=FIG$height) {
   }
 }
 
-# Simulation illustration, with fixed seed and synthetic covariates.
-# TRUE labels are used only to color points in this drawing; not in GB fitting.
+
 make_example <- function() {
   set.seed(FIG$seed)
   n<-90L
@@ -1226,8 +1186,8 @@ sim_granulation <- function() {
     text(center[1],center[2]+.32,label,cex=.83,col=col,font=2)
   }
   point_panel('(a) Coarse initial representation')
-  # A visual boundary surrounding all points, not the radius used in the code.
-  ring(seq_len(nrow(x)),'Root ball','#505A66',1.03)
+
+    ring(seq_len(nrow(x)),'Root ball','#505A66',1.03)
   point_panel('(b) Recursive binary refinement')
   ring(which(group==1),'B1',COL[1],1.06)
   ring(which(group!=1),'B2','#7B71AC',1.02)
