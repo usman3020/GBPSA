@@ -1,0 +1,1455 @@
+# FIVE SELECTED REAL DATASETS: ORIGINAL + STABILIZED + ADAPTIVE GB-PSA
+library(survival)
+library(ggplot2)
+library(openxlsx)
+has_rsf <- requireNamespace('randomForestSRC',quietly=TRUE)
+
+OPT <- list(
+  seed=20261213L, reps=10L, sample_sizes=c(200L,300L,500L),
+  censor_levels=c(.10,.25,.40,.55,.70), noise=5L, train_fraction=.70,
+  family_criterion='BIC', # 'AIC', 'AICc', or 'BIC'
+  max_depth=3L, min_n=22L, min_events=8L, max_screen_features=2L,
+  split_features=2L, nstart=3L, geo_weight=0.00,
+  reuse_child_fits=TRUE, reuse_depth_tree=TRUE,
+  mixture_min_evidence=9, geometry_bic_weight=0.80,
+  hybrid_ibs_tolerance=0.012, ball_complexity_penalty=3,
+  validation_fraction=.25, validation_preference='IBS',
+  ntree=200L, runtime_reps=3L, run_runtime=TRUE,
+  run_real_data=TRUE, real_reps=10L, real_max_n=1200L,
+  score_censor_floor=.05, score_min_pairs=1L,
+  improve_real=TRUE,
+  adaptive_real=TRUE,
+  adaptive_anchors=c('Global BIC-AFT','Cox PH'),
+  adaptive_alpha_grid=c(0,0.25,0.50,0.75,1),
+  adaptive_lambda_grid=c(0,10,30),
+  adaptive_min_events_grid=c(0L,15L),
+  adaptive_ibs_margin=0.0005,
+  shrink_lambda_grid=c(0,5,10,20,40,80,Inf),
+  shrink_min_events_grid=c(0L,12L,20L,30L),
+  shrink_validation_margin=0.0005,
+  print_all_rows=FALSE, show_plots=TRUE, plot_every_scenario=TRUE,
+  stop_on_gbpsa_failure=TRUE,
+  workbook='GBPSA_RealData_Five_Selected_Adaptive.xlsx'
+)
+# Only two scenarios: separated K=3 and homogeneous K=1.
+# The generating mechanisms and original GB-PSA fitting/selection rules are unchanged.
+SCENARIOS <- data.frame(
+  scenario=c('Easy_K3','Homogeneous'),
+  K=c(3L,1L),
+  separation=c('easy','hard'),
+  stringsAsFactors=FALSE
+)
+ORIGINAL_CASE_OFFSET <- c(Easy_K3=0L,Homogeneous=0L)
+FAMILY <- c('exponential','weibull','lognormal','loglogistic')
+
+bind_rows <- function(x) {
+  x <- Filter(function(z) is.data.frame(z)&&nrow(z)>0,x)
+  if(!length(x)) return(data.frame())
+  common <- unique(unlist(lapply(x,names)))
+  x <- lapply(x,function(a) {for(v in setdiff(common,names(a))) a[[v]] <- NA; a[,common,drop=FALSE]})
+  rownames(x[[1]]) <- NULL
+  out <- do.call(rbind,x); rownames(out)<-NULL;out
+}
+ari <- function(x,y) {
+  if(length(x)!=length(y)||length(x)<2||anyNA(x)||anyNA(y)) return(NA_real_)
+  tab<-table(x,y); n<-sum(tab)
+  c2<-function(v) sum(v*(v-1)/2)
+  a<-c2(tab); b<-c2(rowSums(tab)); c<-c2(colSums(tab)); e<-b*c/choose(n,2)
+  den<-(b+c)/2-e
+  if(abs(den)<1e-12) return(if(length(unique(x))==1&&length(unique(y))==1) 1 else 0)
+  (a-e)/den
+}
+
+  cluster_accuracy <- function(pred, truth) {
+  if(length(pred)!=length(truth) || !length(pred) || anyNA(pred) || anyNA(truth))
+    return(NA_real_)
+  z <- table(factor(pred),factor(truth)); k <- max(dim(z))
+  if(k > 15L) stop('Too many clusters for exact label assignment')
+  w <- matrix(0,nrow=k,ncol=k)
+  w[seq_len(nrow(z)),seq_len(ncol(z))] <- as.matrix(z)
+  # Dynamic-programming maximum-weight one-to-one assignment.
+  scores <- rep(-Inf,2^k); scores[1L] <- 0
+  for(i in seq_len(k)) {
+    newer <- rep(-Inf,2^k)
+    possible <- which(is.finite(scores)) - 1L
+    for(mask in possible) for(j in seq_len(k)) {
+      bit <- bitwShiftL(1L,j-1L)
+      if(bitwAnd(mask,bit)==0L) {
+        nxt <- bitwOr(mask,bit)+1L
+        newer[nxt] <- max(newer[nxt],scores[mask+1L]+w[i,j])
+      }
+    }
+    scores <- newer
+  }
+  as.numeric(scores[2^k])/length(truth)
+}
+rate <- function(z) if(!length(z)||all(is.na(z))) NA_real_ else mean(z,na.rm=TRUE)
+clean_mean <- function(z) if(all(is.na(z))) NA_real_ else mean(z,na.rm=TRUE)
+clean_sd <- function(z) if(sum(is.finite(z))<2) NA_real_ else sd(z,na.rm=TRUE)
+
+simulate <- function(n,K,separation,censor,noise,seed) {
+  set.seed(seed)
+  radius<-switch(separation,easy=3.5,hard=.90,very_hard=.55)
+  theta<-2*pi*(seq_len(K)-1)/K
+  centres<-cbind(radius*cos(theta),radius*sin(theta))
+  grp<-sample.int(K,n,replace=TRUE)
+  X<-centres[grp,,drop=FALSE]+matrix(rnorm(2*n),n,2)
+  colnames(X)<-c('x1','x2')
+  
+  fam<-rep(c('weibull','lognormal','exponential','loglogistic'),length.out=K)
+  surv_time<-numeric(n)
+  for(k in seq_len(K)) {
+    id<-which(grp==k); mu<-as.numeric(X[id,1:2,drop=FALSE]%*%c(.22,-.18))
+    if(fam[k]=='weibull') surv_time[id]<-9*exp(mu)*(-log(runif(length(id))))^(1/2.2)
+    if(fam[k]=='lognormal') surv_time[id]<-exp(2.1+mu+.55*rnorm(length(id)))
+    if(fam[k]=='exponential') surv_time[id]<-rexp(length(id),rate=.09*exp(-mu))
+    if(fam[k]=='loglogistic') surv_time[id]<-exp(2.1+mu+.60*qlogis(runif(length(id))))
+  }
+  f<-function(lam) mean(-expm1(-lam*surv_time))-censor
+  lam<-uniroot(f,c(1e-12,1000))$root
+  C<-rexp(n,lam)
+  if(noise>0) {
+    Z<-matrix(rnorm(n*noise),n,noise)
+    colnames(Z)<-paste0('noise',seq_len(noise))
+    X<-cbind(X,Z)
+  }
+  d<-data.frame(X,time=pmin(surv_time,C),event=as.integer(surv_time<=C),
+                true_group=grp,true_family=fam[grp],true_time=surv_time,check.names=FALSE)
+  list(data=d,covs=colnames(X),actual_censor=mean(d$event==0),group_family=fam)
+}
+
+scaler_fit <- function(d,cols) {
+  mu<-vapply(d[cols],mean,numeric(1)); sdv<-vapply(d[cols],sd,numeric(1))
+  sdv[!is.finite(sdv)|sdv<1e-9]<-1;list(mu=mu,sd=sdv)
+}
+scaler_apply <- function(d,sc) {
+  X<-as.matrix(d[,names(sc$mu),drop=FALSE]);
+  sweep(sweep(X,2,sc$mu,'-'),2,sc$sd,'/')
+}
+
+
+  mixture_evidence <- function(x, starts=3L, maxit=65L) {
+  x <- as.numeric(x); n <- length(x)
+  if(n < 25L || sd(x) < 1e-9) return(list(evidence=-Inf, cut=NA_real_))
+  sx <- sd(x); floor_sd <- max(0.23*sx,1e-5)
+  ll1 <- sum(dnorm(x,mean(x),sx,log=TRUE))
+  best_ll <- -Inf; best <- NULL
+  probs <- list(c(.25,.75),c(.15,.85),c(.35,.65))
+  for(j in seq_len(min(starts,length(probs)))) {
+    mu <- as.numeric(quantile(x,probs[[j]],names=FALSE))
+    sig <- rep(max(sx*.75,floor_sd),2); pi1 <- .5
+    for(iter in seq_len(maxit)) {
+      aa <- log(pi1)+dnorm(x,mu[1],sig[1],log=TRUE)
+      bb <- log1p(-pi1)+dnorm(x,mu[2],sig[2],log=TRUE)
+      mm <- pmax(aa,bb)
+      den <- mm+log(exp(aa-mm)+exp(bb-mm))
+      z <- exp(aa-den); z[!is.finite(z)] <- .5
+      pnew <- mean(z)
+      if(pnew < .12 || pnew > .88) break
+      w1 <- sum(z); w2 <- n-w1
+      mu <- c(sum(z*x)/w1,sum((1-z)*x)/w2)
+      sig <- c(sqrt(sum(z*(x-mu[1])^2)/w1),
+               sqrt(sum((1-z)*(x-mu[2])^2)/w2))
+      sig <- pmax(sig,floor_sd); pi1 <- pnew
+    }
+    aa <- log(pi1)+dnorm(x,mu[1],sig[1],log=TRUE)
+    bb <- log1p(-pi1)+dnorm(x,mu[2],sig[2],log=TRUE)
+    mm <- pmax(aa,bb); ll2 <- sum(mm+log(exp(aa-mm)+exp(bb-mm)))
+    if(is.finite(ll2) && ll2 > best_ll &&
+       abs(diff(mu)) > .55*sx && pi1 > .12 && pi1 < .88) {
+      best_ll <- ll2; best <- sort(mu)
+    }
+  }
+  if(is.null(best)) return(list(evidence=-Inf,cut=NA_real_))
+ 
+     evidence <- 2*(best_ll-ll1)-3*log(n)
+  list(evidence=as.numeric(evidence),cut=mean(best))
+}
+
+
+  select_covariates <- function(d,covs,max_features=2L) {
+  geo <- vapply(covs,function(v) mixture_evidence(d[[v]])$evidence,numeric(1))
+  association <- vapply(covs,function(v) {
+    fit <- tryCatch(suppressWarnings(coxph(reformulate(v,response='Surv(time,event)'),
+                                           data=d)),error=function(e) NULL)
+    if(is.null(fit))return(0)
+    z <- tryCatch(summary(fit)$coefficients,error=function(e) NULL)
+    if(is.null(z)||!length(z))return(0)
+    pv <- as.numeric(z[1,ncol(z)])
+    if(is.finite(pv)) pmin(-log10(pmax(pv,1e-12)),8) else 0
+  },numeric(1))
+  rank_score <- pmax(0,geo)/10 + association/8
+  names(sort(rank_score,decreasing=TRUE))[seq_len(min(max_features,length(covs)))]
+}
+
+
+                    aft_fit_all <- function(d,covs,criterion='BIC') {
+  covs<-covs[vapply(d[covs],function(z) sd(z)>1e-9,logical(1))]
+  rhs<-if(length(covs)) reformulate(covs,response='Surv(time,event)') else Surv(time,event)~1
+  fits<-lapply(FAMILY,function(f) tryCatch(
+    suppressWarnings(survreg(rhs,data=d,dist=f)),error=function(e) NULL))
+  names(fits)<-FAMILY
+  tab<-bind_rows(lapply(FAMILY,function(f) {
+    fit<-fits[[f]]
+    if(is.null(fit)) return(data.frame(family=f,status='failed',loglik=NA_real_,parameters=NA_real_,
+                                       AIC=NA_real_,AICc=NA_real_,BIC=NA_real_))
+    LL<-as.numeric(logLik(fit));p<-attr(logLik(fit),'df');N<-nrow(d)
+    AIC<- -2*LL+2*p; AICc<-if(N>p+1) AIC+2*p*(p+1)/(N-p-1) else Inf
+    data.frame(family=f,status='ok',loglik=LL,parameters=p,
+               AIC=AIC,AICc=AICc,BIC=-2*LL+p*log(N))
+  }))
+  values<-tab[[criterion]];values[!is.finite(values)]<-Inf
+  if(all(is.infinite(values))) return(NULL)
+  win<-which.min(values)
+  tab$selected<-seq_len(nrow(tab))==win
+  tab$delta<-values-min(values)
+  tab$weight<-ifelse(is.finite(tab$delta),exp(-pmin(tab$delta,140)/2),0)
+  tab$weight<-tab$weight/sum(tab$weight)
+  list(fit=fits[[tab$family[win]]],family=tab$family[win],ll=tab$loglik[win],
+       p=tab$parameters[win],tab=tab,covs=covs)
+}
+
+
+    aft_predict <- function(m,newdata,times) {
+  fit<-m$fit;mu<-as.numeric(predict(fit,newdata=newdata,type='lp'))
+  sc<-if(m$family=='exponential') 1 else fit$scale
+  lt<-log(pmax(times,1e-12))
+  zz<-outer(mu,lt,function(a,b) (b-a)/sc)
+  S<-switch(m$family,
+            exponential=exp(-exp(pmin(zz,700))),
+            weibull=exp(-exp(pmin(zz,700))),
+            lognormal=pnorm(zz,lower.tail=FALSE),
+            loglogistic=plogis(zz,lower.tail=FALSE))
+  S<-matrix(pmax(0,pmin(1,as.numeric(S))),nrow=length(mu))
+  S
+}
+
+
+  apply_rule <- function(X,rule) {
+  if(rule$type=='median') return(ifelse(X[,rule$variable] <= rule$threshold,1L,2L))
+  if(rule$type=='projection') {
+    zz <- as.numeric(X[,rule$features,drop=FALSE] %*% rule$weights)
+    return(ifelse(zz<=rule$threshold,1L,2L))
+  }
+  X2<-X[,rule$features,drop=FALSE]
+  d1<-rowSums(sweep(X2,2,rule$centers[1,],'-')^2)
+  d2<-rowSums(sweep(X2,2,rule$centers[2,],'-')^2)
+  ifelse(d1<=d2,1L,2L)
+}
+
+fit_gb <- function(d,covs,depth=3L,seed=1L,opt=OPT) {
+  set.seed(seed)
+  sc <- scaler_fit(d,covs); X <- scaler_apply(d,sc)
+  base_covs <- select_covariates(d,covs,opt$max_screen_features)
+  diagnostic <- list(); node_seq <- 0L
+  build <- function(ix,lev,cached_parent=NULL) {
+    node_seq <<- node_seq+1L; id <- node_seq
+    dc <- d[ix,,drop=FALSE]
+    parent <- if(isTRUE(opt$reuse_child_fits) && !is.null(cached_parent))
+      cached_parent else aft_fit_all(dc,base_covs,opt$family_criterion)
+    if(is.null(parent))stop('No AFT candidate converged in ball ',id)
+    node <- list(id=id,idx=ix,n=length(ix),events=sum(dc$event),depth=lev,
+                 model=parent,terminal=TRUE,rule=NULL,left=NULL,right=NULL,
+                 gain=NA_real_,geometry_evidence=0)
+    if(lev>=depth || length(ix)<2L*opt$min_n ||
+       sum(dc$event)<2L*opt$min_events) return(node)
+    proposed <- list()
+  
+      for(v in covs) {
+      ev <- mixture_evidence(X[ix,v])
+      if(is.finite(ev$evidence) && ev$evidence>=opt$mixture_min_evidence) {
+        proposed[[paste0('mixture_',v)]] <- list(
+          rule=list(type='median',variable=v,threshold=ev$cut),
+          evidence=ev$evidence,kind='mixture')
+      }
+    }
+ 
+       vars <- base_covs[seq_len(min(opt$split_features,length(base_covs)))]
+    XX <- X[ix,vars,drop=FALSE]
+    for(v in vars) {
+      proposed[[paste0('median_',v)]] <- list(
+        rule=list(type='median',variable=v,threshold=median(XX[,v])),
+        evidence=0,kind='survival')
+    }
+    if(nrow(unique(as.data.frame(XX)))>1L) for(j in seq_len(opt$nstart)) {
+      km <- tryCatch(kmeans(XX,centers=2,nstart=1),error=function(e) NULL)
+      if(!is.null(km)) proposed[[paste0('kmeans_',j)]] <- list(
+        rule=list(type='kmeans',features=vars,centers=km$centers),
+        evidence=0,kind='survival')
+    }
+    best <- NULL; best_score <- 0; considered <- 0L
+    for(nm in names(proposed)) {
+      prop <- proposed[[nm]]; cl <- apply_rule(X[ix,,drop=FALSE],prop$rule)
+      a <- ix[cl==1L]; b <- ix[cl==2L]
+      if(min(length(a),length(b))<opt$min_n ||
+         min(sum(d$event[a]),sum(d$event[b]))<opt$min_events) next
+      L <- tryCatch(aft_fit_all(d[a,,drop=FALSE],base_covs,opt$family_criterion),
+                    error=function(e) NULL)
+      R <- tryCatch(aft_fit_all(d[b,,drop=FALSE],base_covs,opt$family_criterion),
+                    error=function(e) NULL)
+      if(is.null(L)||is.null(R))next
+      considered <- considered+1L
+      surv_gain <- 2*(L$ll+R$ll-parent$ll) -
+        (L$p+R$p-parent$p)*log(nrow(d))
+  
+        joint <- surv_gain + opt$geometry_bic_weight*prop$evidence
+      diagnostic[[length(diagnostic)+1L]] <<- data.frame(
+        node=id,depth=lev,proposal=nm,kind=prop$kind,n=length(ix),
+        geometry_evidence=prop$evidence,survival_gain=surv_gain,
+        joint_gain=joint,accepted=FALSE)
+      if(is.finite(joint) && joint>best_score) {
+        best_score <- joint
+        best <- list(a=a,b=b,rule=prop$rule,name=nm,
+                     evidence=prop$evidence,kind=prop$kind,
+                     survival_gain=surv_gain,L=L,R=R)
+      }
+    }
+    if(is.null(best))return(node)
+    if(length(diagnostic)) {
+      j <- which(vapply(diagnostic,function(z) z$node[1]==id &&
+                          identical(z$proposal[1],best$name),logical(1)))
+      if(length(j))diagnostic[[tail(j,1)]]$accepted <<- TRUE
+    }
+    node$terminal <- FALSE; node$rule <- best$rule
+    node$rule$name <- best$name; node$gain <- best_score
+    node$geometry_evidence <- max(0,best$evidence)
+    node$left <- build(best$a,lev+1L,if(isTRUE(opt$reuse_child_fits)) best$L else NULL)
+    node$right <- build(best$b,lev+1L,if(isTRUE(opt$reuse_child_fits)) best$R else NULL)
+    node
+  }
+  tree <- build(seq_len(nrow(d)),0L)
+  leaves <- list()
+  label <- function(z) {
+    if(z$terminal) {
+      z$leaf_id <- length(leaves)+1L
+      leaves[[length(leaves)+1L]] <<- z
+    } else {
+      z$left <- label(z$left);z$right <- label(z$right)
+    }
+    z
+  }
+  tree <- label(tree)
+  geometry_total <- function(z) {
+    if(z$terminal) return(0)
+    z$geometry_evidence + geometry_total(z$left) + geometry_total(z$right)
+  }
+  list(tree=tree,leaves=leaves,sc=sc,covs=covs,
+       selected_covs=base_covs,balls=length(leaves),
+       geometry_evidence=geometry_total(tree),
+       split_candidates=bind_rows(diagnostic))
+}
+
+route <- function(gb,d) {
+  X<-scaler_apply(d,gb$sc)
+  follow<-function(node,x) {
+    if(node$terminal)return(node$leaf_id)
+    cl<-apply_rule(matrix(x,nrow=1,dimnames=list(NULL,names(x))),node$rule)
+    if(cl==1) follow(node$left,x) else follow(node$right,x)
+  }
+  vapply(seq_len(nrow(X)),function(i) follow(gb$tree,X[i,]),integer(1))
+}
+gb_predict <- function(gb,d,times) {
+  ids<-route(gb,d);S<-matrix(NA_real_,nrow(d),length(times))
+  for(j in unique(ids)) {
+    ii<-which(ids==j)
+    S[ii,]<-aft_predict(gb$leaves[[j]]$model,d[ii,,drop=FALSE],times)
+  }
+  S
+}
+
+surv_step <- function(fit,t,left=FALSE) {
+  if(!length(fit$time))return(rep(1,length(t)))
+  idx<-findInterval(t,fit$time,left.open=left)
+  c(1,fit$surv)[idx+1L]
+}
+
+         score <- function(train,test,S,times,return_diagnostics=FALSE) {
+  diag <- list(n_fallback=0L, evaluation_points=length(times),
+               informative_pairs=NA_real_, issue='')
+  if(is.null(S)||!is.matrix(S)||nrow(S)!=nrow(test)||ncol(S)!=length(times)) {
+    stop('Prediction matrix has invalid dimensions; cannot evaluate metrics.')
+  }
+  if(!length(times)||length(times)<3L || any(!is.finite(times)) || any(diff(times)<=0))
+    stop('IBS requires at least three increasing finite evaluation times.')
+  bad <- !is.finite(S)
+  if(any(bad)) {
+    km_event <- survfit(Surv(time,event)~1,data=train)
+    baseline <- surv_step(km_event,times)
+    if(any(!is.finite(baseline))) stop('KM fallback prediction unavailable.')
+    tmp <- matrix(rep(baseline,each=nrow(test)),nrow=nrow(test))
+    S[bad] <- tmp[bad]
+    diag$n_fallback <- sum(bad)
+    diag$issue <- sprintf('Replaced %d nonfinite predicted survival cells using training KM',sum(bad))
+    warning(diag$issue,call.=FALSE)
+  }
+ 
+            S[] <- pmax(0, pmin(1, as.numeric(S)))
+  stopifnot(is.matrix(S), nrow(S) == nrow(test), ncol(S) == length(times))
+  dt <- diff(times)
+  rmst <- as.numeric((S[,-ncol(S),drop=FALSE] + S[,-1,drop=FALSE]) %*% dt / 2)
+  if(length(rmst)!=nrow(test) || any(!is.finite(rmst)))
+    stop('Non-finite integrated survival predictions in C-index calculation.')
+  risk <- -as.numeric(rmst)
+  ci <- tryCatch(as.numeric(concordance(Surv(time,event)~risk,
+                                        data=transform(test,risk=risk),reverse=TRUE)$concordance),
+                 error=function(e) NA_real_)
+
+                   if(!is.finite(ci)) {
+    if(length(unique(risk))==1 && sum(test$event)>0L &&
+       any(outer(test$time,test$time, '<') & outer(test$event==1L,rep(TRUE,nrow(test)),'&'))) {
+      ci <- .5  # all tied predictions and comparable event pairs -> 0.5 by definition
+    } else stop('C-index undefined: no informative comparable observed-event pairs or invalid risk.')
+  }
+  kmc <- survfit(Surv(time,1-event)~1,data=train)
+ 
+                  floor_G <- OPT$score_censor_floor
+  G_eval <- pmax(floor_G, surv_step(kmc,times))
+  G_event <- pmax(floor_G,surv_step(kmc,test$time,left=TRUE))
+  brier <- vapply(seq_along(times),function(j) {
+    alive <- test$time>times[j]
+    dead <- test$time<=times[j] & test$event==1L
+    weights <- numeric(nrow(test))
+    weights[alive] <- 1/G_eval[j]
+    weights[dead] <- 1/G_event[dead]
+    mean(weights*(as.numeric(alive)-S[,j])^2)
+  },numeric(1))
+  ibs <- sum(dt*(head(brier,-1L)+tail(brier,-1L))/2)/sum(dt)
+  if(!is.finite(ibs)) stop('IBS numerical failure after censor stabilization.')
+  ans <- c(cindex=ci,ibs=ibs)
+  if(isTRUE(return_diagnostics)) return(list(score=ans,diagnostics=diag))
+  ans
+}
+
+cox_predict <- function(fit,d,times) {
+  obj<-survfit(fit,newdata=d)
+  mat<-if(is.matrix(obj$surv)) obj$surv else matrix(obj$surv,ncol=1)
+  out<-matrix(1,nrow(d),length(times));idx<-findInterval(times,obj$time)
+  for(j in seq_along(times)) if(idx[j]>0) out[,j]<-mat[idx[j],]
+  out
+}
+rsf_predict <- function(fit,d,times) {
+  z<-predict(fit,newdata=d);tm<-z$time.interest
+  out<-matrix(1,nrow(d),length(times));id<-findInterval(times,tm)
+  for(j in seq_along(times))if(id[j]>0)out[,j]<-z$survival[,id[j]]
+  out
+}
+
+# Family recovery = subject-weighted exact family matching. ARI = clusters.
+recovery <- function(gb,train,test) {
+  a<-route(gb,train);b<-route(gb,test)
+  fa<-vapply(a,function(i) gb$leaves[[i]]$model$family,character(1))
+  fb<-vapply(b,function(i) gb$leaves[[i]]$model$family,character(1))
+  purity<-function(cl,truth) {
+    tab<-table(cl,truth)
+    sum(apply(tab,1L,max))/sum(tab)
+  }
+  c(ari_train=ari(a,train$true_group),ari_test=ari(b,test$true_group),
+    accuracy_train=cluster_accuracy(a,train$true_group),
+    accuracy_test=cluster_accuracy(b,test$true_group),
+    family_train=mean(fa==train$true_family),family_test=mean(fb==test$true_family),
+    group_purity_train=purity(a,train$true_group),
+    group_purity_test=purity(b,test$true_group),
+    family_purity_test=purity(b,test$true_family),
+    count_correct=as.numeric(gb$balls==length(unique(train$true_group))))
+}
+
+
+             prune_gb <- function(gb,cut_depth) {
+  out <- gb
+  leaves <- list()
+  cut <- function(node) {
+    if(node$terminal || node$depth>=cut_depth) {
+      node$terminal <- TRUE
+      node$rule <- NULL
+      node$left <- NULL
+      node$right <- NULL
+      node$leaf_id <- length(leaves)+1L
+      leaves[[length(leaves)+1L]] <<- node
+      return(node)
+    }
+    node$left <- cut(node$left)
+    node$right <- cut(node$right)
+    node
+  }
+  out$tree <- cut(gb$tree)
+  out$leaves <- leaves
+  out$balls <- length(leaves)
+  geototal <- function(node) if(node$terminal) 0 else
+    node$geometry_evidence+geototal(node$left)+geototal(node$right)
+  out$geometry_evidence <- geototal(out$tree)
+  # Diagnostics refer to node ids from the complete tree; filter retained
+  # internal nodes to avoid reporting pruned splits as final splits.
+  nodes <- integer()
+  visit <- function(node) {
+    if(node$terminal) return(invisible(NULL))
+    nodes <<- c(nodes,node$id)
+    visit(node$left);visit(node$right)
+    invisible(NULL)
+  }
+  visit(out$tree)
+  if(nrow(out$split_candidates))
+    out$split_candidates <- out$split_candidates[
+      out$split_candidates$node %in% nodes,,drop=FALSE]
+  out
+}
+
+
+             score_validation <- function(train,test,S,times) {
+  if(is.null(S) || !is.matrix(S) || any(!is.finite(S)))
+    stop('Validation survival prediction has non-finite values or invalid shape.')
+  if(nrow(S) != nrow(test) || ncol(S) != length(times) || length(times)<3L)
+    stop('Validation survival-prediction matrix has incorrect dimensions.')
+  dt <- diff(times)
+  rmst <- as.numeric(S[,-ncol(S),drop=FALSE] %*% dt +
+                       S[,-1L,drop=FALSE] %*% dt)/2
+  risk <- -as.numeric(rmst)
+  ci <- tryCatch(as.numeric(survival::concordance(
+    survival::Surv(time,event) ~ risk,
+    data=transform(test,risk=risk),reverse=TRUE)$concordance),
+    error=function(e) NA_real_)
+  kmc <- survival::survfit(survival::Surv(time,1-event)~1,data=train)
+  brier <- vapply(seq_along(times), function(j) {
+    t <- times[j]
+    gt <- surv_step(kmc,t)
+    if(!is.finite(gt) || gt < .05) return(NA_real_)
+    alive <- test$time>t
+    dead <- test$time<=t & test$event==1
+    wt <- numeric(nrow(test))
+    wt[alive] <- 1/gt
+    if(any(dead)) wt[dead] <- 1/pmax(.05,surv_step(kmc,test$time[dead],left=TRUE))
+    mean(wt*(as.numeric(alive)-S[,j])^2)
+  },numeric(1))
+  ibs <- if(any(!is.finite(brier))) NA_real_ else
+    sum(dt*(head(brier,-1L)+tail(brier,-1L))/2)/sum(dt)
+  c(cindex=ci,ibs=ibs)
+}
+
+
+                 fit_validated_gb <- function(train,covs,seed,opt=OPT) {
+  set.seed(seed+17L)
+  id <- sample.int(nrow(train));ni <- max(55L,floor(nrow(train)*(1-opt$validation_fraction)))
+  fitdata <- train[id[seq_len(ni)],,drop=FALSE]
+  valdata <- train[id[-seq_len(ni)],,drop=FALSE]
+  tvec <- sort(unique(as.numeric(quantile(fitdata$time[fitdata$event==1],
+                                          probs=seq(.10,.65,length.out=12)))))
+  trials <- list()
+  full_inner <- NULL
+  if(isTRUE(opt$reuse_depth_tree)) {
+    full_inner <- tryCatch(
+      fit_gb(fitdata,covs,depth=opt$max_depth,seed=seed+11L,opt=opt),
+      error=function(e) {warning('Full inner tree failed; using original depth-specific fits: ',
+                                 conditionMessage(e));NULL})
+  }
+  for(depth in 0:opt$max_depth) {
+    z <- tryCatch({
+      model <- if(!is.null(full_inner)) prune_gb(full_inner,depth) else
+        fit_gb(fitdata,covs,depth=depth,seed=seed+11L,opt=opt)
+      Sval <- gb_predict(model,valdata,tvec)
+      if(any(!is.finite(Sval))) {
+        # A failed local AFT prediction is not valid validation evidence.
+        # Reject this depth rather than silently replacing predictions.
+        stop('Nonfinite local AFT survival predictions at validation depth ',depth,
+             '; depth excluded from selection.')
+      }
+      sc <- score_validation(fitdata,valdata,Sval,tvec)
+      data.frame(depth=depth,balls=model$balls,geometry_evidence=model$geometry_evidence,
+                 validation_cindex=unname(sc['cindex']),
+                 validation_ibs=unname(sc['ibs']),error='')
+    },error=function(e) {
+      # Errors previously collapsed into a generic 'GB-PSA failed' message.
+      # Capture the immediate R call for every depth, and print it at once.
+      call_text <- if(is.null(conditionCall(e))) '<no call>' else
+        paste(deparse(conditionCall(e)),collapse=' ')
+      msg <- paste0('depth=',depth,': ',conditionMessage(e),
+                    ' [call: ',call_text,']')
+      cat('  VALIDATION DEPTH ERROR: ',msg,'\n',sep='')
+      data.frame(depth=depth,balls=NA_integer_,geometry_evidence=NA_real_,
+                 validation_cindex=NA_real_,validation_ibs=NA_real_,error=msg)
+    })
+    trials[[length(trials)+1L]] <- z
+  }
+  tab <- bind_rows(trials)
+  ok <- which(is.finite(tab$validation_ibs))
+  if(!length(ok)) {
+    cat('\n  VALIDATION TABLE (all depths):\n')
+    print(tab,row.names=FALSE)
+    if(all(nzchar(tab$error))) {
+      stop('All validation depths raised errors. The first detailed cause is: ',
+           tab$error[1L],call.=FALSE)
+    }
+    stop('All validation IBS values are undefined although at least one depth fitted. ',
+         'Examine censoring support and event counts; do not replace them with invented scores.',
+         call.=FALSE)
+  }
+
+                     pred_depth <- tab$depth[ok[which.min(tab$validation_ibs[ok])]]
+  
+                   admissible <- ok[tab$validation_ibs[ok] <= min(tab$validation_ibs[ok]) +
+                     opt$hybrid_ibs_tolerance]
+  evidence_score <- tab$geometry_evidence[admissible] -
+    opt$ball_complexity_penalty*(tab$balls[admissible]-1L)
+  evidence_score[!is.finite(evidence_score)] <- -Inf
+  best <- admissible[which.max(evidence_score)]
+  if(length(best)==0L || !is.finite(evidence_score[which.max(evidence_score)]))
+    best <- ok[which.min(tab$validation_ibs[ok])]
+  hybrid_depth <- tab$depth[best]
+
+                     outer_full <- NULL
+  if(isTRUE(opt$reuse_depth_tree)) {
+    outer_full <- tryCatch(
+      fit_gb(train,covs,depth=max(pred_depth,hybrid_depth),seed=seed+111L,opt=opt),
+      error=function(e) {warning('Outer reuse failed; original refit fallback: ',
+                                 conditionMessage(e));NULL})
+  }
+  if(!is.null(outer_full)) {
+    predictive <- prune_gb(outer_full,pred_depth)
+    hybrid <- if(hybrid_depth==pred_depth) predictive else prune_gb(outer_full,hybrid_depth)
+  } else {
+    predictive <- fit_gb(train,covs,depth=pred_depth,seed=seed+111L,opt=opt)
+    hybrid <- if(hybrid_depth==pred_depth) predictive else
+      fit_gb(train,covs,depth=hybrid_depth,seed=seed+111L,opt=opt)
+  }
+  tab$predictive_selected <- tab$depth==pred_depth
+  tab$hybrid_selected <- tab$depth==hybrid_depth
+  list(predictive=predictive,hybrid=hybrid,validation=tab,
+       predictive_depth=pred_depth,hybrid_depth=hybrid_depth,
+       inner_fitdata=fitdata,inner_valdata=valdata,inner_full=full_inner,
+       inner_seed=seed+11L,inner_times=tvec)
+}
+
+
+# ===================== EXPERIMENTAL REAL-DATA STABILIZATION =====================
+
+                 
+shrink_weights <- function(gb, ids, lambda, min_events) {
+  ne <- vapply(gb$leaves,function(b) as.numeric(b$events),numeric(1))
+  w <- if(is.infinite(lambda)) rep(0,length(ne)) else
+    if(lambda==0) rep(1,length(ne)) else ne/(ne+lambda)
+  w[ne<min_events] <- 0
+  as.numeric(w[ids])
+}
+
+stabilized_predict <- function(gb, global_model, d, times, lambda, min_events) {
+  sl <- gb_predict(gb,d,times)
+  sg <- aft_predict(global_model,d,times)
+  if(!identical(dim(sl),dim(sg))) stop('Local/global survival matrices have different dimensions')
+  if(any(!is.finite(sl)) || any(!is.finite(sg)))
+    stop('Non-finite local/global prediction, refusing unlogged replacement')
+  ww <- shrink_weights(gb,route(gb,d),lambda,min_events)
+  out <- sl*ww + sg*(1-ww)
+  dim(out) <- dim(sl)
+  out[] <- pmax(0,pmin(1,as.numeric(out)))
+  out
+}
+
+
+               tune_real_shrink <- function(got, variant, covs, opt=OPT) {
+  fitdata <- got$inner_fitdata
+  valdata <- got$inner_valdata
+  tim <- got$inner_times
+  dep <- if(variant=='hybrid') got$hybrid_depth else got$predictive_depth
+  inner_gb <- if(!is.null(got$inner_full)) prune_gb(got$inner_full,dep) else
+    fit_gb(fitdata,covs,depth=dep,seed=got$inner_seed,opt=opt)
+  global_model <- aft_fit_all(fitdata,covs,opt$family_criterion)
+  if(is.null(global_model)) stop('Cannot fit inner global BIC-AFT model for shrinkage')
+  local_pred <- gb_predict(inner_gb,valdata,tim)
+  glob_pred <- aft_predict(global_model,valdata,tim)
+  if(any(!is.finite(local_pred)) || any(!is.finite(glob_pred)))
+    stop('Inner local/global survival predictions not finite')
+  lab <- route(inner_gb,valdata)
+  cells <- list()
+  for(lam in opt$shrink_lambda_grid) for(me in opt$shrink_min_events_grid) {
+    # avoid evaluating duplicate global-only settings
+    if(is.infinite(lam) && me!=0L) next
+    ww <- shrink_weights(inner_gb,lab,lam,me)
+    pred <- local_pred*ww + glob_pred*(1-ww)
+    dim(pred) <- dim(local_pred)
+    v <- tryCatch(score_validation(fitdata,valdata,pred,tim),
+                  error=function(e) c(cindex=NA_real_,ibs=NA_real_))
+    cells[[length(cells)+1L]] <- data.frame(
+      lambda=lam,min_events=me,validation_ibs=unname(v['ibs']),
+      validation_cindex=unname(v['cindex']),mean_local_weight=mean(ww))
+  }
+  tab <- bind_rows(cells)
+  ok <- which(is.finite(tab$validation_ibs))
+  if(!length(ok)) stop('No valid shrinkage validation IBS candidates')
+  best_ibs <- min(tab$validation_ibs[ok])
+  near <- ok[tab$validation_ibs[ok]<=best_ibs+opt$shrink_validation_margin]
+  # Retain more local interpretation among empirically indistinguishable IBS.
+  j <- near[which.max(tab$mean_local_weight[near])]
+  # An exact tie prefers lower threshold and lower lambda, deterministic.
+  equal <- near[abs(tab$mean_local_weight[near]-tab$mean_local_weight[j])<1e-10]
+  if(length(equal)>1L) j <- equal[order(tab$min_events[equal],tab$lambda[equal])][1L]
+  tab$selected <- seq_len(nrow(tab))==j
+  list(lambda=tab$lambda[j],min_events=as.integer(tab$min_events[j]),
+       ibs=tab$validation_ibs[j],cindex=tab$validation_cindex[j],grid=tab)
+}
+
+
+                  fit_real_anchor <- function(d,covs,anchor) {
+  if(anchor=='Global BIC-AFT') {
+    z <- aft_fit_all(d,covs,'BIC')
+    if(is.null(z)) stop('Global BIC-AFT anchor failed to fit')
+    return(z)
+  }
+  if(anchor=='Cox PH') {
+    z<-suppressWarnings(survival::coxph(
+      reformulate(covs,response='Surv(time,event)'),data=d,x=FALSE))
+    return(z)
+  }
+  stop('Unsupported anchor: ',anchor)
+}
+
+predict_real_anchor <- function(fit,d,times,anchor) {
+  if(anchor=='Global BIC-AFT') aft_predict(fit,d,times) else
+    if(anchor=='Cox PH') cox_predict(fit,d,times) else
+      stop('Unsupported anchor: ',anchor)
+}
+
+adaptive_real_predict <- function(gb,global_fit,d,times,anchor,alpha,lambda,min_events) {
+  local_s<-gb_predict(gb,d,times)
+  global_s<-predict_real_anchor(global_fit,d,times,anchor)
+  if(!identical(dim(local_s),dim(global_s)) ||
+     any(!is.finite(local_s)) || any(!is.finite(global_s)))
+    stop('Invalid adaptive local/global survival predictions')
+  w<-alpha*shrink_weights(gb,route(gb,d),lambda,min_events)
+  out<-local_s*w+global_s*(1-w)
+  dim(out)<-dim(local_s)
+  out[]<-pmax(0,pmin(1,as.numeric(out)))
+  out
+}
+
+
+  tune_real_adaptive <- function(got,variant,covs,opt=OPT) {
+  fitdata<-got$inner_fitdata
+  valdata<-got$inner_valdata
+  tim<-got$inner_times
+  dep<-if(variant=='hybrid') got$hybrid_depth else got$predictive_depth
+  inner_gb<-if(!is.null(got$inner_full)) prune_gb(got$inner_full,dep) else
+    fit_gb(fitdata,covs,depth=dep,seed=got$inner_seed,opt=opt)
+  local_s<-gb_predict(inner_gb,valdata,tim)
+  if(any(!is.finite(local_s))) stop('Non-finite GB-PSA local inner predictions')
+  ids<-route(inner_gb,valdata)
+  records<-list()
+ 
+     for(anchor in opt$adaptive_anchors) {
+    anchor_fit<-tryCatch(fit_real_anchor(fitdata,covs,anchor),error=function(e) NULL)
+    if(is.null(anchor_fit)) next
+    global_s<-tryCatch(predict_real_anchor(anchor_fit,valdata,tim,anchor),
+                       error=function(e) NULL)
+    if(is.null(global_s) || !identical(dim(global_s),dim(local_s)) ||
+       any(!is.finite(global_s))) next
+    for(alpha in opt$adaptive_alpha_grid) {
+      for(lam in opt$adaptive_lambda_grid) {
+        for(me in opt$adaptive_min_events_grid) {
+          # Deduplicate global-only and exact local-only alternatives.
+          if(alpha==0 && (lam!=0 || me!=0L)) next
+          if(alpha==1 && lam==0 && me!=0L) next
+          w<-alpha*shrink_weights(inner_gb,ids,lam,me)
+          pred<-local_s*w+global_s*(1-w)
+          dim(pred)<-dim(local_s)
+          z<-tryCatch(score_validation(fitdata,valdata,pred,tim),
+                      error=function(e) c(cindex=NA_real_,ibs=NA_real_))
+          records[[length(records)+1L]]<-data.frame(
+            anchor=anchor,alpha=alpha,lambda=lam,min_events=me,
+            mean_local_weight=mean(w),
+            validation_ibs=unname(z['ibs']),validation_cindex=unname(z['cindex']))
+        }
+      }
+    }
+  }
+  grid<-bind_rows(records)
+  if(!nrow(grid)) stop('No valid adaptive anchor could be fitted')
+  ok<-which(is.finite(grid$validation_ibs))
+  if(!length(ok)) stop('All adaptive candidates had invalid validation IBS')
+  best<-min(grid$validation_ibs[ok])
+  near<-ok[grid$validation_ibs[ok] <= best+opt$adaptive_ibs_margin]
+ 
+                       concord<-grid$validation_cindex[near]
+  concord[!is.finite(concord)]<- -Inf
+  best_ci<-max(concord)
+  tied<-if(is.finite(best_ci)) near[concord >= best_ci-1e-12] else near
+ 
+                       j<-tied[which.max(grid$mean_local_weight[tied])]
+  grid$selected<-seq_len(nrow(grid))==j
+  list(anchor=grid$anchor[j],alpha=grid$alpha[j],
+       lambda=grid$lambda[j],min_events=as.integer(grid$min_events[j]),
+       validation_ibs=grid$validation_ibs[j],
+       validation_cindex=grid$validation_cindex[j],grid=grid)
+}
+
+
+                      REAL_SPEC <- list(
+  pbc       =list(time='time',   event='status', mode='pbc_death',
+                  covars=c('age','bili','albumin','protime','platelet','edema','sex')),
+  mgus2     =list(time='futime', event='death', mode='binary',
+                  covars=c('age','sex','hgb','creat','mspike')),
+  flchain   =list(time='futime', event='death', mode='binary',
+                  covars=c('age','sex','kappa','lambda','creatinine','mgus')),
+  lung      =list(time='time',   event='status', mode='lung',
+                  covars=c('age','sex','ph.ecog','ph.karno','wt.loss')),
+  rotterdam =list(time='rtime',  event='recur',mode='binary',
+                  covars=c('age','meno','nodes','pgr','er','hormon','chemo','grade'))
+)
+
+prepare_real_data <- function(dataset,spec,max_n=OPT$real_max_n,seed=OPT$seed) {
+ 
+   orig <- NULL
+  if('package:survival' %in% search()) {
+    env <- as.environment('package:survival')
+    if(exists(dataset,envir=env,inherits=FALSE))
+      orig <- get(dataset,envir=env,inherits=FALSE)
+  }
+  if(is.null(orig) && exists(dataset,envir=asNamespace('survival'),inherits=FALSE))
+    orig <- get(dataset,envir=asNamespace('survival'),inherits=FALSE)
+  if(is.null(orig)) {
+    e <- new.env(parent=baseenv())
+    suppressWarnings(utils::data(list=dataset,package='survival',envir=e))
+    if(exists(dataset,envir=e,inherits=FALSE)) orig <- get(dataset,envir=e)
+  }
+  if(is.null(orig)) stop('Dataset not found in installed survival package: ',dataset,
+                         '; check survival package version and data() index.')
+  if(!is.data.frame(orig)) stop('Dataset is not a data frame: ',dataset)
+  if(spec$mode=='colon_death') orig<-orig[orig$etype==2L,,drop=FALSE]
+  vars <- intersect(spec$covars,names(orig))
+  if(length(vars)<2) stop('Too few predictor variables for ',dataset)
+  if(!(spec$time %in% names(orig)) || !(spec$event %in% names(orig)))
+    stop('Survival outcome column missing for ',dataset)
+  ytime <- as.numeric(orig[[spec$time]])
+  yevent <- as.numeric(orig[[spec$event]])
+  if(spec$mode=='lung') yevent <- as.integer(yevent==2L)
+  if(spec$mode=='pbc_death') yevent <- as.integer(yevent==2L)
+  if(spec$mode=='binary'||spec$mode=='colon_death') yevent <- as.integer(yevent==1L)
+
+    cov <- orig[,vars,drop=FALSE]
+  for(v in names(cov)) {
+    if(is.character(cov[[v]]) || is.factor(cov[[v]]) || is.logical(cov[[v]]))
+      cov[[v]] <- as.factor(cov[[v]])
+  }
+  ok <- is.finite(ytime) & ytime>0 & is.finite(yevent) & yevent %in% 0:1
+  ok <- ok & complete.cases(cov)
+  cov <- droplevels(cov[ok,,drop=FALSE]);ytime<-ytime[ok];yevent<-yevent[ok]
+  if(nrow(cov)<80L || sum(yevent)<20L || sum(1L-yevent)<4L)
+    stop('Insufficient complete cases/events/censoring for ',dataset)
+  keep <- vapply(cov,function(z) length(unique(z))>=2L,logical(1))
+  cov <- cov[,keep,drop=FALSE]
+  if(!ncol(cov)) stop('No variable varies in ',dataset)
+  design <- stats::model.matrix(~ . - 1,data=cov)
+  colnames(design) <- make.names(colnames(design),unique=TRUE)
+ 
+                  keep2 <- apply(design,2,function(z) {
+    if(!all(is.finite(z)) || !is.finite(sd(z)) || sd(z)<=1e-8) return(FALSE)
+    binary <- all(z %in% c(0,1))
+    if(binary) return(sum(z==1)>=6L && sum(z==0)>=6L)
+    TRUE
+  })
+  design<-design[,keep2,drop=FALSE]
+ 
+                  if(ncol(design)) {
+    q <- qr(cbind(.Intercept=rep(1,nrow(design)),design),tol=1e-8)
+    independent <- q$pivot[seq_len(q$rank)]
+    independent <- independent[independent>1L]-1L
+    design <- design[,independent,drop=FALSE]
+  }
+  if(ncol(design)<2L) stop('Insufficient usable predictors in ',dataset)
+
+                   if(ncol(design)>8L) design<-design[,seq_len(8L),drop=FALSE]
+  dd <- data.frame(design,time=ytime,event=yevent,check.names=FALSE)
+  full_n <- nrow(dd)
+  if(nrow(dd)>max_n) {
+    set.seed(seed+sum(utf8ToInt(dataset)))
+    i<-sample.int(nrow(dd),max_n)
+    dd<-dd[i,,drop=FALSE]
+  }
+  list(data=dd,covs=colnames(design),full_n=full_n,
+       raw_n=nrow(orig),used_n=nrow(dd),events=sum(dd$event),
+       censor_fraction=mean(dd$event==0L),outcome=spec$time,
+       event_definition=spec$mode,source='R survival package')
+}
+
+
+                 run_real_case <- function(dataset,prepared,rep,seed,opt=OPT) {
+  d<-prepared$data;covs<-prepared$covs;n<-nrow(d)
+  
+                   set.seed(seed)
+  ix <- unlist(lapply(split(seq_len(n),d$event),function(ids) {
+    sample(ids,max(2L,min(length(ids)-2L,as.integer(floor(length(ids)*opt$train_fraction)))))
+  }),use.names=FALSE)
+  train<-d[ix,,drop=FALSE];test<-d[-ix,,drop=FALSE]
+  if(sum(train$event)<12L || sum(test$event)<2L)
+    stop('Cannot evaluate this split: inadequate train/test observed events.')
+  times<-sort(unique(as.numeric(quantile(train$time[train$event==1L],
+                                         probs=seq(.10,.65,length.out=14)))))
+  if(length(times)<3L || diff(range(times))<=0L)stop('Real-data time grid is degenerate.')
+  rows<-list();balls<-list();failures<-list();shrink_tuning<-list();adaptive_tuning<-list()
+  add <- function(method,sc,seconds,nballs=NA_real_,fallback=0L,error='',
+                  agreement_accuracy=NA_real_,agreement_ari=NA_real_) {
+    rows[[length(rows)+1L]]<<-data.frame(dataset=dataset,rep=rep,seed=seed,
+                                         n=n,events=prepared$events,censor_fraction=prepared$censor_fraction,
+                                         method=method,cindex=unname(sc['cindex']),ibs=unname(sc['ibs']),
+                                         balls=nballs,elapsed=seconds,fallback_cells=fallback,error=error,
+                                         agreement_accuracy=agreement_accuracy,agreement_ari=agreement_ari)
+  }
+  safe <- function(method,expr) {
+    t0<-proc.time()[3]
+    tryCatch({out<-expr();add(method,out$score,proc.time()[3]-t0,
+                              nballs=out$balls,fallback=out$fallback,
+                              agreement_accuracy=if(is.null(out$agreement_accuracy)) NA_real_ else out$agreement_accuracy,
+                              agreement_ari=if(is.null(out$agreement_ari)) NA_real_ else out$agreement_ari)},
+             error=function(e) {
+               message('  REAL METHOD ERROR [',dataset,' / ',method,']: ',conditionMessage(e))
+               add(method,c(cindex=NA_real_,ibs=NA_real_),proc.time()[3]-t0,error=conditionMessage(e))
+             })
+  }
+  t0<-proc.time()[3]
+  
+                              got<-tryCatch(fit_validated_gb(train,covs,seed,opt),error=function(e) {
+    message('  REAL GB FIT FAILURE ',dataset,': ',conditionMessage(e));NULL
+  })
+ 
+                               agreement_accuracy <- NA_real_; agreement_ari <- NA_real_
+  if(!is.null(got)) {
+    hybrid_ids <- route(got$hybrid,test)
+    predictive_ids <- route(got$predictive,test)
+    agreement_accuracy <- cluster_accuracy(hybrid_ids,predictive_ids)
+    agreement_ari <- ari(hybrid_ids,predictive_ids)
+  }
+  for(v in c('hybrid','predictive')) {
+    name<-paste('GB-PSA',v)
+    if(is.null(got)) {
+      add(name,c(cindex=NA_real_,ibs=NA_real_),proc.time()[3]-t0,
+          error='GB-PSA validation/fitting failed')
+      next
+    }
+    model<-got[[v]]
+    safe(name,function() {
+      se<-score(train,test,gb_predict(model,test,times),times,return_diagnostics=TRUE)
+      list(score=se$score,balls=model$balls,fallback=se$diagnostics$n_fallback,
+           agreement_accuracy=agreement_accuracy,agreement_ari=agreement_ari)
+    })
+    balls[[length(balls)+1L]] <- bind_rows(lapply(seq_along(model$leaves),function(j) {
+      b<-model$leaves[[j]]
+      data.frame(dataset=dataset,rep=rep,seed=seed,method=name,ball=j,
+                 size=b$n,events=b$events,selected_family=b$model$family,
+                 selected_covariates=paste(b$model$covs,collapse=','),
+                 criterion=opt$family_criterion)
+    }))
+  }
+
+                                if(isTRUE(opt$improve_real) && !is.null(got)) {
+    global_outer <- tryCatch(aft_fit_all(train,covs,opt$family_criterion),
+                             error=function(e) NULL)
+    if(!is.null(global_outer)) for(v in c('hybrid','predictive')) {
+      method <- paste('GB-PSA',v,'stabilized')
+      chosen <- tryCatch(tune_real_shrink(got,v,covs,opt),error=function(e) {
+        message('  SHRINK TUNING FAILED [',dataset,' / ',v,']: ',conditionMessage(e))
+        NULL
+      })
+      if(is.null(chosen)) {
+        # Fallback is EXACT original prediction, with a visible note.
+        chosen <- list(lambda=0,min_events=0L,ibs=NA_real_,cindex=NA_real_,
+                       grid=data.frame(lambda=0,min_events=0,validation_ibs=NA_real_,
+                                       validation_cindex=NA_real_,
+                                       mean_local_weight=1,selected=TRUE))
+      }
+      tune <- chosen$grid
+      tune$dataset <- dataset
+      tune$rep <- rep
+      tune$seed <- seed
+      tune$variant <- v
+      shrink_tuning[[length(shrink_tuning)+1L]] <- tune
+      local({
+        vv<-v; cc<-chosen; nm<-method
+        safe(nm,function() {
+          pred<-stabilized_predict(got[[vv]],global_outer,test,times,
+                                   cc$lambda,cc$min_events)
+          se<-score(train,test,pred,times,return_diagnostics=TRUE)
+          list(score=se$score,balls=got[[vv]]$balls,
+               fallback=se$diagnostics$n_fallback)
+        })
+      })
+    }
+  }
+
+                               if(isTRUE(opt$adaptive_real) && !is.null(got)) {
+    for(v in c('hybrid','predictive')) {
+      name<-paste('GB-PSA',v,'adaptive')
+      chosen<-tryCatch(tune_real_adaptive(got,v,covs,opt),error=function(e) {
+        message('  ADAPTIVE TUNING FAILED [',dataset,' / ',v,']: ',conditionMessage(e))
+        NULL
+      })
+      if(is.null(chosen)) {
+        # No invented metrics; retain a recorded failed row if tuning fails.
+        add(name,c(cindex=NA_real_,ibs=NA_real_),0,
+            nballs=got[[v]]$balls,error='Adaptive tuning failed')
+        next
+      }
+      tuning<-chosen$grid
+      tuning$dataset<-dataset;tuning$rep<-rep;tuning$seed<-seed
+      tuning$variant<-v
+      adaptive_tuning[[length(adaptive_tuning)+1L]]<-tuning
+      local({
+        vv<-v;cc<-chosen;nm<-name
+        safe(nm,function() {
+          gf<-fit_real_anchor(train,covs,cc$anchor)
+          s<-adaptive_real_predict(got[[vv]],gf,test,times,cc$anchor,
+                                   cc$alpha,cc$lambda,cc$min_events)
+          se<-score(train,test,s,times,return_diagnostics=TRUE)
+          list(score=se$score,balls=got[[vv]]$balls,
+               fallback=se$diagnostics$n_fallback)
+        })
+      })
+    }
+  }
+  for(f in FAMILY) safe(paste('Global',f,'AFT'),function() {
+    fit<-survreg(reformulate(covs,response='Surv(time,event)'),data=train,dist=f)
+    list(score=score(train,test,aft_predict(list(fit=fit,family=f),test,times),times),balls=1L,fallback=0L)
+  })
+  safe('Global BIC-AFT',function() {
+    fit<-aft_fit_all(train,covs,'BIC')
+    list(score=score(train,test,aft_predict(fit,test,times),times),balls=1L,fallback=0L)
+  })
+  safe('Cox PH',function() {
+    fit<-coxph(reformulate(covs,response='Surv(time,event)'),data=train)
+    list(score=score(train,test,cox_predict(fit,test,times),times),balls=NA_real_,fallback=0L)
+  })
+  safe('Kaplan-Meier',function() {
+    km<-survfit(Surv(time,event)~1,data=train)
+    mat<-matrix(rep(surv_step(km,times),each=nrow(test)),nrow=nrow(test))
+    list(score=score(train,test,mat,times),balls=NA_real_,fallback=0L)
+  })
+  if(has_rsf) safe('Random survival forest',function() {
+    rf<-randomForestSRC::rfsrc(reformulate(covs,response='Surv(time,event)'),
+                               data=train,ntree=opt$ntree,importance=FALSE,forest=TRUE,nodesize=15)
+    list(score=score(train,test,rsf_predict(rf,test,times),times),balls=NA_real_,fallback=0L)
+  })
+  list(raw=bind_rows(rows),ball_models=bind_rows(balls),
+       shrink_tuning=bind_rows(shrink_tuning),
+       adaptive_tuning=bind_rows(adaptive_tuning))
+}
+
+REAL_RAW<-data.frame();REAL_BALL_MODELS<-data.frame();REAL_DESIGN<-data.frame()
+REAL_SUMMARY<-data.frame();REAL_PAIRED<-data.frame()
+REAL_AGREEMENT<-data.frame();REAL_AGREEMENT_SUMMARY<-data.frame()
+REAL_SHRINK_TUNING<-data.frame();REAL_SHRINK_SELECTED<-data.frame()
+REAL_IMPROVEMENT<-data.frame()
+REAL_ADAPTIVE_TUNING<-data.frame();REAL_ADAPTIVE_SELECTED<-data.frame()
+REAL_ADAPTIVE_IMPROVEMENT<-data.frame()
+REAL_ADAPTIVE_VS_ANCHOR<-data.frame()
+if(isTRUE(OPT$run_real_data)) {
+  rr<-list();bb<-list();meta<-list();tt<-list();at<-list()
+  cat('\n============== REAL SURVIVAL DATASETS ==============\n')
+  for(i in seq_along(REAL_SPEC)) {
+    nm<-names(REAL_SPEC)[i]
+    prep_error <- ''
+    dat<-tryCatch(prepare_real_data(nm,REAL_SPEC[[i]]),error=function(e) {
+      prep_error <<- conditionMessage(e)
+      message('REAL DATASET SKIPPED [',nm,']: ',prep_error);NULL
+    })
+    if(is.null(dat)) {
+      meta[[length(meta)+1L]]<-data.frame(dataset=nm,status='skipped',n=NA_integer_,
+                                          events=NA_integer_,censor_fraction=NA_real_,original_n=NA_integer_,
+                                          complete_n=NA_integer_,covariates='',reason=prep_error)
+      next
+    }
+    meta[[length(meta)+1L]]<-data.frame(dataset=nm,status='included',n=dat$used_n,
+                                        events=dat$events,censor_fraction=dat$censor_fraction,
+                                        original_n=dat$raw_n,complete_n=dat$full_n,
+                                        covariates=paste(dat$covs,collapse=','),reason='')
+    for(r in seq_len(OPT$real_reps)) {
+      seed<-as.integer(OPT$seed+200000L+i*1000L+r*17L)
+      cat(sprintf('Real %d/%d | %s | split %d/%d | n=%d\n',i,length(REAL_SPEC),nm,r,OPT$real_reps,dat$used_n))
+      res<-tryCatch(run_real_case(nm,dat,r,seed),error=function(e) {
+        message('REAL SPLIT FAILURE: ',conditionMessage(e));NULL
+      })
+      if(!is.null(res)) {
+        rr[[length(rr)+1L]]<-res$raw
+        bb[[length(bb)+1L]]<-res$ball_models
+        tt[[length(tt)+1L]]<-res$shrink_tuning
+        at[[length(at)+1L]]<-res$adaptive_tuning
+      }
+    }
+  }
+  REAL_RAW<-bind_rows(rr);REAL_BALL_MODELS<-bind_rows(bb);REAL_DESIGN<-bind_rows(meta)
+  REAL_SHRINK_TUNING<-bind_rows(tt)
+  REAL_ADAPTIVE_TUNING<-bind_rows(at)
+  if(nrow(REAL_ADAPTIVE_TUNING))
+    REAL_ADAPTIVE_SELECTED<-subset(REAL_ADAPTIVE_TUNING,selected==TRUE)
+  if(nrow(REAL_SHRINK_TUNING)) REAL_SHRINK_SELECTED<-subset(REAL_SHRINK_TUNING,selected==TRUE)
+  if(nrow(REAL_DESIGN)) {
+    cat(sprintf('REAL DATASETS INCLUDED: %d/%d\n',
+                sum(REAL_DESIGN$status=='included'),nrow(REAL_DESIGN)))
+  }
+  if(nrow(REAL_RAW)) {
+    REAL_SUMMARY<-bind_rows(lapply(split(REAL_RAW,interaction(REAL_RAW$dataset,REAL_RAW$method,drop=TRUE)),function(z) {
+      data.frame(dataset=z$dataset[1],method=z$method[1],reps=nrow(z),
+                 cindex_mean=clean_mean(z$cindex),cindex_sd=clean_sd(z$cindex),
+                 cindex_n=sum(is.finite(z$cindex)),
+                 ibs_mean=clean_mean(z$ibs),ibs_sd=clean_sd(z$ibs),ibs_n=sum(is.finite(z$ibs)),
+                 balls_mean=clean_mean(z$balls),elapsed_mean=clean_mean(z$elapsed),
+                 fallback_cells=sum(z$fallback_cells),errors=sum(nzchar(z$error)))
+    }))
+    real_hybrid <- subset(REAL_RAW,method=='GB-PSA hybrid')
+    real_predictive <- subset(REAL_RAW,method=='GB-PSA predictive')
+    if(nrow(real_hybrid) && nrow(real_predictive)) {
+      pair <- merge(real_hybrid,real_predictive,
+                    by=c('dataset','rep','seed'),suffixes=c('_hybrid','_predictive'))
+      if(nrow(pair)) {
+        REAL_AGREEMENT <- data.frame(
+          dataset=pair$dataset,rep=pair$rep,seed=pair$seed,
+          accuracy_agreement=pair$agreement_accuracy_hybrid,
+          ari_agreement=pair$agreement_ari_hybrid,
+          hybrid_balls=pair$balls_hybrid,
+          predictive_balls=pair$balls_predictive)
+        REAL_AGREEMENT_SUMMARY<-bind_rows(lapply(
+          split(REAL_AGREEMENT,REAL_AGREEMENT$dataset),function(z) {
+            data.frame(dataset=z$dataset[1],reps=nrow(z),
+                       accuracy_agreement_mean=clean_mean(z$accuracy_agreement),
+                       accuracy_agreement_sd=clean_sd(z$accuracy_agreement),
+                       ari_agreement_mean=clean_mean(z$ari_agreement),
+                       ari_agreement_sd=clean_sd(z$ari_agreement),
+                       accuracy_n=sum(is.finite(z$accuracy_agreement)),
+                       ari_n=sum(is.finite(z$ari_agreement)),
+                       hybrid_balls_mean=clean_mean(z$hybrid_balls),
+                       predictive_balls_mean=clean_mean(z$predictive_balls))
+          }))
+      }
+    }
+ 
+       REAL_IMPROVEMENT <- bind_rows(lapply(c('hybrid','predictive'),function(v) {
+      old <- subset(REAL_RAW,method==paste('GB-PSA',v))
+      new <- subset(REAL_RAW,method==paste('GB-PSA',v,'stabilized'))
+      m <- merge(old,new,by=c('dataset','rep','seed'),
+                 suffixes=c('_original','_stabilized'))
+      if(!nrow(m)) return(data.frame())
+      byset <- split(m,m$dataset)
+      bind_rows(lapply(byset,function(z) {
+        delta_c <- z$cindex_stabilized-z$cindex_original
+        delta_b <- z$ibs_stabilized-z$ibs_original
+        data.frame(dataset=z$dataset[1],variant=v,reps=nrow(z),
+                   original_cindex=clean_mean(z$cindex_original),
+                   stabilized_cindex=clean_mean(z$cindex_stabilized),
+                   delta_cindex=clean_mean(delta_c),
+                   cindex_wins=sum(delta_c>1e-10,na.rm=TRUE),
+                   original_ibs=clean_mean(z$ibs_original),
+                   stabilized_ibs=clean_mean(z$ibs_stabilized),
+                   delta_ibs=clean_mean(delta_b),
+                   ibs_wins=sum(delta_b< -1e-10,na.rm=TRUE),
+                   original_balls=clean_mean(z$balls_original),
+                   stabilized_balls=clean_mean(z$balls_stabilized),
+                   original_runtime=clean_mean(z$elapsed_original),
+                   stabilized_runtime=clean_mean(z$elapsed_stabilized))
+      }))
+    }))
+    REAL_ADAPTIVE_IMPROVEMENT<-bind_rows(lapply(c('hybrid','predictive'),function(v) {
+      old<-subset(REAL_RAW,method==paste('GB-PSA',v,'stabilized'))
+      new<-subset(REAL_RAW,method==paste('GB-PSA',v,'adaptive'))
+      paired<-merge(old,new,by=c('dataset','rep','seed'),
+                    suffixes=c('_stabilized','_adaptive'))
+      if(!nrow(paired)) return(data.frame())
+      bind_rows(lapply(split(paired,paired$dataset),function(z) {
+        dc<-z$cindex_adaptive-z$cindex_stabilized
+        di<-z$ibs_adaptive-z$ibs_stabilized
+        data.frame(dataset=z$dataset[1],variant=v,reps=nrow(z),
+                   stabilized_cindex=clean_mean(z$cindex_stabilized),
+                   adaptive_cindex=clean_mean(z$cindex_adaptive),
+                   delta_cindex=clean_mean(dc),cindex_wins=sum(dc>0,na.rm=TRUE),
+                   stabilized_ibs=clean_mean(z$ibs_stabilized),
+                   adaptive_ibs=clean_mean(z$ibs_adaptive),
+                   delta_ibs=clean_mean(di),ibs_wins=sum(di<0,na.rm=TRUE),
+                   adaptive_balls=clean_mean(z$balls_adaptive))
+      }))
+    }))
+    REAL_ADAPTIVE_VS_ANCHOR<-bind_rows(lapply(c('hybrid','predictive'),function(v) {
+      ad<-subset(REAL_RAW,method==paste('GB-PSA',v,'adaptive'))
+      bind_rows(lapply(c('Cox PH','Global BIC-AFT'),function(anchor) {
+        ref<-subset(REAL_RAW,method==anchor)
+        z<-merge(ad,ref,by=c('dataset','rep','seed'),suffixes=c('_gb','_anchor'))
+        if(!nrow(z)) return(data.frame())
+        bind_rows(lapply(split(z,z$dataset),function(a) {
+          dc<-a$cindex_gb-a$cindex_anchor
+          di<-a$ibs_gb-a$ibs_anchor
+          data.frame(dataset=a$dataset[1],variant=v,anchor=anchor,reps=nrow(a),
+                     gb_cindex=clean_mean(a$cindex_gb),anchor_cindex=clean_mean(a$cindex_anchor),
+                     delta_cindex=clean_mean(dc),cindex_wins=sum(dc>0,na.rm=TRUE),
+                     gb_ibs=clean_mean(a$ibs_gb),anchor_ibs=clean_mean(a$ibs_anchor),
+                     delta_ibs=clean_mean(di),ibs_wins=sum(di<0,na.rm=TRUE))
+        }))
+      }))
+    }))
+    real_gb<-subset(REAL_RAW,method=='GB-PSA hybrid')
+    REAL_PAIRED<-bind_rows(lapply(setdiff(unique(REAL_RAW$method),'GB-PSA hybrid'),function(m) {
+      other<-subset(REAL_RAW,method==m)
+      z<-merge(real_gb,other,by=c('dataset','rep','seed'),suffixes=c('_gb','_other'))
+      if(!nrow(z))return(data.frame())
+      data.frame(dataset=z$dataset,rep=z$rep,competitor=m,
+                 delta_cindex=z$cindex_gb-z$cindex_other,
+                 delta_ibs=z$ibs_gb-z$ibs_other)
+    }))
+  }
+  cat('\n============== REAL DATA PREPARATION AUDIT ==============\n')
+  if(nrow(REAL_DESIGN))print(REAL_DESIGN,row.names=FALSE,max=100000)
+  cat('\n============== REAL DATA SUMMARY ==============\n')
+  if(nrow(REAL_SUMMARY)) print(REAL_SUMMARY,row.names=FALSE,max=100000)
+  cat('\n===== REAL DATA: HYBRID vs PREDICTIVE PARTITION AGREEMENT =====\n')
+  if(nrow(REAL_AGREEMENT_SUMMARY)) print(REAL_AGREEMENT_SUMMARY,row.names=FALSE,max=100000)
+  cat('\n===== TRAINING-ONLY SHRINKAGE SETTINGS =====\n')
+  if(nrow(REAL_SHRINK_SELECTED)) print(REAL_SHRINK_SELECTED,row.names=FALSE,max=100000)
+  cat('\n===== PAIRED ORIGINAL VS STABILIZED GB-PSA =====\n')
+  if(nrow(REAL_IMPROVEMENT)) print(REAL_IMPROVEMENT,row.names=FALSE,max=100000)
+  cat('\n===== PAIRED STABILIZED VS ADAPTIVE =====\n')
+  if(nrow(REAL_ADAPTIVE_IMPROVEMENT)) print(REAL_ADAPTIVE_IMPROVEMENT,row.names=FALSE,max=100000)
+  cat('\n===== ADAPTIVE VS GLOBAL ANCHORS =====\n')
+  if(nrow(REAL_ADAPTIVE_VS_ANCHOR)) print(REAL_ADAPTIVE_VS_ANCHOR,row.names=FALSE,max=100000)
+}
+
+
+                             wb <- openxlsx::createWorkbook()
+real_sheets <- list(
+  Settings=data.frame(setting=names(OPT),
+                      value=vapply(OPT,function(x)paste(x,collapse=', '),character(1))),
+  Real_Design=REAL_DESIGN, Real_Raw=REAL_RAW,
+  Real_Summary=REAL_SUMMARY, Real_Paired=REAL_PAIRED,
+  Real_Ball_Models=REAL_BALL_MODELS,
+  Real_Agreement=REAL_AGREEMENT,
+  Real_Agreement_Summary=REAL_AGREEMENT_SUMMARY,
+  Shrink_Tuning=REAL_SHRINK_TUNING,
+  Shrink_Selected=REAL_SHRINK_SELECTED,
+  Improvement_Summary=REAL_IMPROVEMENT,
+  Adaptive_Tuning=REAL_ADAPTIVE_TUNING,
+  Adaptive_Selected=REAL_ADAPTIVE_SELECTED,
+  Adaptive_Improvement=REAL_ADAPTIVE_IMPROVEMENT,
+  Adaptive_vs_Anchor=REAL_ADAPTIVE_VS_ANCHOR,
+  Session=data.frame(info=capture.output(sessionInfo()))
+)
+
+                      for(sheet_name in c('Shrink_Tuning','Shrink_Selected')) {
+  tmp<-real_sheets[[sheet_name]]
+  if(nrow(tmp) && 'lambda' %in% names(tmp)) {
+    tmp$lambda<-ifelse(is.infinite(tmp$lambda),'Inf (global-only)',
+                       as.character(tmp$lambda))
+    real_sheets[[sheet_name]]<-tmp
+  }
+}
+for(nm in names(real_sheets)) {
+  openxlsx::addWorksheet(wb,nm)
+  if(nrow(real_sheets[[nm]])) openxlsx::writeData(wb,nm,real_sheets[[nm]],withFilter=TRUE)
+  openxlsx::freezePane(wb,nm,firstRow=TRUE)
+}
+openxlsx::saveWorkbook(wb,OPT$workbook,overwrite=TRUE)
+cat('Real-data workbook written to:', normalizePath(OPT$workbook), '\n')
+
+# =================== AUTOMATIC FIGURE EXPORT ===================
+
+                      OPT$save_plots <- TRUE
+OPT$plot_width <- 12
+OPT$plot_height <- 7.5
+OPT$plot_dpi <- 300L
+PLOT_DIR <- file.path(dirname(normalizePath(OPT$workbook, mustWork=FALSE)),
+                      paste0(tools::file_path_sans_ext(basename(OPT$workbook)), '_Plots'))
+if(isTRUE(OPT$save_plots) && !dir.exists(PLOT_DIR))
+  dir.create(PLOT_DIR, recursive=TRUE, showWarnings=FALSE)
+PLOT_NUMBER <- 0L
+PLOT_MANIFEST <- character()
+print_plot <- function(p) {
+  if(is.null(p)) return(invisible(NULL))
+  if(!inherits(p, 'ggplot')) stop('Plot export expected a ggplot object')
+  if(isTRUE(OPT$save_plots)) {
+    PLOT_NUMBER <<- PLOT_NUMBER + 1L
+    lab <- p$labels$title
+    if(is.null(lab) || !length(lab) || is.na(lab) || !nzchar(lab)) lab <- 'figure'
+    slug <- tolower(gsub('[^A-Za-z0-9]+', '_', as.character(lab)[1]))
+    slug <- gsub('^_+|_+$', '', slug)
+    slug <- substr(slug, 1L, 70L)
+    if(!nzchar(slug)) slug <- 'figure'
+    stem <- sprintf('%02d_%s', PLOT_NUMBER, slug)
+    png_path <- file.path(PLOT_DIR, paste0(stem, '.png'))
+    pdf_path <- file.path(PLOT_DIR, paste0(stem, '.pdf'))
+    ggplot2::ggsave(png_path, plot=p, width=OPT$plot_width,
+                    height=OPT$plot_height, units='in', dpi=OPT$plot_dpi,
+                    bg='white', limitsize=FALSE)
+    ggplot2::ggsave(pdf_path, plot=p, width=OPT$plot_width,
+                    height=OPT$plot_height, units='in', bg='white', limitsize=FALSE)
+    PLOT_MANIFEST <<- c(PLOT_MANIFEST,
+                        paste(stem, as.character(lab)[1], png_path, pdf_path, sep=' | '))
+    cat('  Saved figure ', PLOT_NUMBER, ': ', png_path, '\n', sep='')
+  }
+  if(isTRUE(OPT$show_plots)) print(p)
+  invisible(p)
+}
+# ================================================================
+
+
+
+                      if((OPT$show_plots || OPT$save_plots) && nrow(REAL_RAW)) {
+  rp<-subset(REAL_RAW,is.finite(cindex))
+  if(nrow(rp)) tryCatch(print_plot(ggplot(rp,aes(method,cindex,fill=method))+
+                                     geom_boxplot(outlier.alpha=.2)+coord_flip()+facet_wrap(~dataset,scales='free_y')+
+                                     theme_minimal()+theme(legend.position='none',plot.title=element_text(hjust=.5))+
+                                     labs(title='Real survival datasets: held-out C-index',x=NULL)),
+                        error=function(e) warning(conditionMessage(e)))
+  rp<-subset(REAL_RAW,is.finite(ibs))
+  if(nrow(rp)) tryCatch(print_plot(ggplot(rp,aes(method,ibs,fill=method))+
+                                     geom_boxplot(outlier.alpha=.2)+coord_flip()+facet_wrap(~dataset,scales='free_y')+
+                                     theme_minimal()+theme(legend.position='none',plot.title=element_text(hjust=.5))+
+                                     labs(title='Real survival datasets: held-out IBS',x=NULL)),
+                        error=function(e) warning(conditionMessage(e)))
+  bp<-subset(REAL_RAW,method %in% c('GB-PSA hybrid','GB-PSA predictive') & is.finite(balls))
+  if(nrow(bp)) tryCatch(print_plot(ggplot(bp,aes(method,balls,fill=method))+
+                                     geom_boxplot()+facet_wrap(~dataset,scales='free_y')+coord_flip()+
+                                     theme_minimal()+theme(legend.position='none',plot.title=element_text(hjust=.5))+
+                                     labs(title='Real datasets: number of selected GB-PSA balls',x=NULL,y='Balls')),
+                        error=function(e) warning(conditionMessage(e)))
+  if(nrow(REAL_BALL_MODELS)) tryCatch(print_plot(ggplot(REAL_BALL_MODELS,
+                                                        aes(selected_family,fill=method))+geom_bar(position='dodge')+
+                                                   facet_wrap(~dataset,scales='free_y')+theme_minimal()+
+                                                   theme(plot.title=element_text(hjust=.5),axis.text.x=element_text(angle=30,hjust=1))+
+                                                   labs(title='Real datasets: selected survival family within each ball',
+                                                        x='Selected family',y='Terminal ball count',fill='GB-PSA method')),
+                                      error=function(e) warning(conditionMessage(e)))
+}
+
+
+                                      if((OPT$show_plots || OPT$save_plots) && nrow(REAL_AGREEMENT)) {
+  aa <- rbind(
+    data.frame(dataset=REAL_AGREEMENT$dataset,rep=REAL_AGREEMENT$rep,
+               measure='Agreement Accuracy',score=REAL_AGREEMENT$accuracy_agreement),
+    data.frame(dataset=REAL_AGREEMENT$dataset,rep=REAL_AGREEMENT$rep,
+               measure='Agreement ARI',score=REAL_AGREEMENT$ari_agreement))
+  aa <- aa[is.finite(aa$score),,drop=FALSE]
+  if(nrow(aa)) {
+    print_plot(ggplot(aa,aes(dataset,score,fill=measure))+geom_boxplot()+
+                 coord_flip()+facet_wrap(~measure,scales='free_x')+
+                 theme_minimal()+theme(plot.title=element_text(hjust=.5))+
+                 labs(title='Held-out partition agreement: GB-PSA hybrid vs predictive',
+                      x='Real dataset',y='Agreement score',fill='Measure'))
+  }
+}
+
+
+                                      if((OPT$show_plots || OPT$save_plots) && nrow(REAL_SHRINK_SELECTED)) {
+  print_plot(ggplot(REAL_SHRINK_SELECTED,aes(variant,mean_local_weight,fill=variant))+
+               geom_boxplot()+facet_wrap(~dataset)+theme_minimal()+
+               theme(plot.title=element_text(hjust=.5),legend.position='none')+
+               labs(title='Training-selected contribution from local ball predictions',
+                    x='GB-PSA variant',y='Mean local prediction weight'))
+}
+if((OPT$show_plots || OPT$save_plots) && nrow(REAL_RAW)) {
+  d<-subset(REAL_RAW,method %in% c('GB-PSA hybrid','GB-PSA hybrid stabilized','GB-PSA hybrid adaptive',
+                                   'GB-PSA predictive','GB-PSA predictive stabilized','GB-PSA predictive adaptive'))
+  if(nrow(d)) {
+    print_plot(ggplot(d,aes(method,cindex,fill=method))+geom_boxplot()+coord_flip()+
+                 facet_wrap(~dataset)+theme_minimal()+theme(legend.position='none')+
+                 labs(title='Original, stabilized and adaptive GB-PSA: held-out C-index',x=NULL))
+    print_plot(ggplot(d,aes(method,ibs,fill=method))+geom_boxplot()+coord_flip()+
+                 facet_wrap(~dataset)+theme_minimal()+theme(legend.position='none')+
+                 labs(title='Original, stabilized and adaptive GB-PSA: held-out IBS',x=NULL))
+  }
+}
+
+
+
+                                      if((OPT$show_plots || OPT$save_plots) && nrow(REAL_ADAPTIVE_IMPROVEMENT)) {
+  print_plot(ggplot(REAL_ADAPTIVE_IMPROVEMENT,
+                    aes(dataset,delta_cindex,fill=variant))+geom_col(position='dodge')+
+               geom_hline(yintercept=0,linetype='dashed')+coord_flip()+theme_minimal()+
+               labs(title='Adaptive minus stabilized: held-out C-index',
+                    x='Dataset',y='Paired mean change',fill='GB-PSA variant'))
+  print_plot(ggplot(REAL_ADAPTIVE_IMPROVEMENT,
+                    aes(dataset,delta_ibs,fill=variant))+geom_col(position='dodge')+
+               geom_hline(yintercept=0,linetype='dashed')+coord_flip()+theme_minimal()+
+               labs(title='Adaptive minus stabilized: held-out IBS',
+                    x='Dataset',y='Paired mean change (negative is better)',fill='GB-PSA variant'))
+}
+if((OPT$show_plots || OPT$save_plots) && nrow(REAL_ADAPTIVE_SELECTED)) {
+  print_plot(ggplot(REAL_ADAPTIVE_SELECTED,
+                    aes(anchor,fill=variant))+geom_bar(position='dodge')+
+               facet_wrap(~dataset)+theme_minimal()+
+               labs(title='Training-selected global anchor for adaptive GB-PSA',
+                    x='Global anchor',y='Selected runs',fill='GB-PSA variant'))
+  print_plot(ggplot(REAL_ADAPTIVE_SELECTED,
+                    aes(variant,mean_local_weight,fill=variant))+geom_boxplot()+
+               facet_wrap(~dataset)+theme_minimal()+
+               labs(title='Adaptive GB-PSA: share of local survival prediction',
+                    x='GB-PSA variant',y='Mean local weight'))
+}
+cat('Five-dataset real-data experiment complete.\n')
+
+
+
+# ==================== ORIGINAL GB-PSA FRAMEWORK FIGURES ====================
+FIG <- list(dir=if(exists("PLOT_DIR")) PLOT_DIR else getwd(),width=12,height=4.6,dpi=300,
+            show=OPT$show_plots,save=OPT$save_plots,seed=20261215L)
+COL <- c('#416C9B','#CB795F','#4E9B84')
+
+save_and_show<-function(draw,name,width=FIG$width,height=FIG$height) {
+  if(isTRUE(FIG$show)) draw()
+  if(isTRUE(FIG$save)) {
+    if(!dir.exists(FIG$dir))dir.create(FIG$dir,recursive=TRUE)
+    grDevices::png(file.path(FIG$dir,paste0(name,'.png')),
+                   width=width,height=height,units='in',res=FIG$dpi,bg='white')
+    draw();grDevices::dev.off()
+    grDevices::pdf(file.path(FIG$dir,paste0(name,'.pdf')),
+                   width=width,height=height,useDingbats=FALSE)
+    draw();grDevices::dev.off()
+  }
+}
+
+real_concept<-function() {
+  set.seed(FIG$seed)
+  n<-c(88L,94L,67L)
+  mu<-matrix(c(-2.3,-.5, 0.8,1.55, 2.9,-.8),ncol=2,byrow=TRUE)
+  x<-do.call(rbind,lapply(1:3,function(j)
+    cbind(rnorm(n[j],mu[j,1],c(.82,.90,.68)[j]),
+          rnorm(n[j],mu[j,2],c(.72,.74,.60)[j]))))
+  g<-rep(1:3,n)
+  old<-par(no.readonly=TRUE);on.exit(par(old))
+  par(mfrow=c(1,3),mar=c(3,3,2.8,.9),oma=c(0,0,1.5,0),family='sans',las=1)
+  setup<-function(title) {
+    plot(NA,xlim=c(-5.5,5.5),ylim=c(-5.5,5.5),asp=1,
+         xlab='Standardized feature 1',ylab='Standardized feature 2',
+         main=title,cex.main=.88,cex.lab=.78,cex.axis=.74)
+    grid(col='#E9EDF1',lty=3)
+  }
+  setup('(a) Baseline patient feature space')
+  points(x,pch=16,cex=.43,col=adjustcolor('#71879F',alpha.f=.65))
+  setup('(b) Ball-based local models')
+  points(x,pch=16,cex=.45,col=adjustcolor(COL[g],alpha.f=.62))
+  lab<-c('Weibull','Lognormal','Log-logistic')
+  for(j in 1:3) {
+    xy<-x[g==j,,drop=FALSE]
+    cen<-colMeans(xy)
+    rr<-max(sqrt(rowSums(sweep(xy,2,cen,'-')^2)))*1.02
+    symbols(cen[1],cen[2],circles=rr,inches=FALSE,add=TRUE,
+            fg=COL[j],bg=NA,lwd=2)
+    points(cen[1],cen[2],pch=4,lwd=2,col=COL[j])
+    text(cen[1],cen[2]+.35,paste0('B',j,': ',lab[j]),cex=.68,col=COL[j],font=2)
+  }
+  t<-seq(0,12,length.out=200)
+  s1<-exp(-(t/7)^1.7)
+  s2<-pnorm((log(pmax(t,1e-6))-log(5.9))/.65,lower.tail=FALSE)
+  s3<-1/(1+(t/5.6)^2.2)
+  plot(t,s1,type='l',lwd=2.4,col=COL[1],ylim=c(0,1),
+       xlab='Time',ylab='Survival probability',
+       main='(c) Survival curves',cex.main=.88,cex.lab=.78,cex.axis=.74)
+  lines(t,s2,col=COL[2],lwd=2.4,lty=2)
+  lines(t,s3,col=COL[3],lwd=2.4,lty=3)
+  grid(col='#E9EDF1',lty=3)
+  legend('topright',legend=paste0('B',1:3,': ',lab),lty=1:3,lwd=2.4,
+         col=COL,cex=.63,bty='n')
+  mtext('Schematic example of real cohort',
+        outer=TRUE,side=3,line=.2,cex=.98,font=2)
+}
+
+save_and_show(real_concept,'GBPSA_RealData_Local_Model_Illustration',width=12,height=4.6)
+
+if(isTRUE(OPT$save_plots)) {
+  PLOT_MANIFEST <- c(PLOT_MANIFEST, paste('GBPSA_RealData_Local_Model_Illustration', file.path(PLOT_DIR,'GBPSA_RealData_Local_Model_Illustration.png'), file.path(PLOT_DIR,'GBPSA_RealData_Local_Model_Illustration.pdf'), sep=' | '))
+  PLOT_NUMBER <- PLOT_NUMBER + 2L
+}
+
+if(isTRUE(OPT$save_plots)) {
+  writeLines(c('Figure | Title | PNG | PDF', PLOT_MANIFEST), file.path(PLOT_DIR,'Figure_Index.txt'))
+  cat('Total exported figures:',PLOT_NUMBER,' | Folder:',normalizePath(PLOT_DIR),'\n')
+}
+
